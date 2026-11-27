@@ -1,0 +1,9 @@
+[package]
+name = "proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "客户端与 Mac 端之间的控制消息编解码"
+
+[dependencies]

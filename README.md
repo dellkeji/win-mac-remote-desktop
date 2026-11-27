@@ -1,0 +1,47 @@
+# Win → Mac 远程桌面（内部自研）
+
+Windows 控制 Mac 的低延迟远程桌面。组内几个人使用，局域网 / 公司 VPN 内直连，无服务端。
+
+设计文档：
+
+- [自研设计方案](docs/plans/2026-11-27-win-mac-remote-desktop-design.md)
+- [方案对比与决策记录](docs/plans/2026-11-27-mac-remote-access-options.md)
+
+## 工程结构
+
+```text
+crates/
+  proto/        控制消息编解码（手写二进制，无 protoc 依赖）
+  keymap/       Windows 扫描码 → macOS 虚拟键码
+  transport/    QUIC 传输：证书固定、可靠通道、视频单向流
+  mac-agent/    Mac 端进程（仅 macOS 编译，Windows 上为空 crate）
+  win-client/   Windows 客户端
+docs/plans/     设计与决策文档
+scripts/        安装、升级、授权脚本
+```
+
+## 构建
+
+```bash
+cargo build --workspace
+cargo test --workspace
+```
+
+- `proto`、`keymap`、`transport` 与 `win-client` 在 Windows / macOS 都能构建。
+- `mac-agent` 的所有代码都在 `#[cfg(target_os = "macos")]` 下，非 macOS 上编译为空 crate，不影响其他 crate 的构建与测试。
+
+## 当前进度
+
+| 阶段 | 状态 |
+|---|---|
+| M0 技术验证 | 进行中。`proto`、`keymap`、`transport` 已完成并通过测试（44 项）；P1/P3/P4/P5 需要在 Mac 上执行，P7 需在公司 VPN 上实测 |
+| M1 局域网 MVP | 未开始 |
+| M2 日常可用 | 未开始 |
+
+已完成的模块：
+
+- **proto**：控制消息编解码，带版本协商、未知标签/截断/越界枚举校验；视频帧头独立于控制通道
+- **keymap**：扫描码 → 物理键 → macOS 键码；两套修饰键预设；未映射键返回 `None` 而不是猜
+- **transport**：QUIC + 双向证书固定；控制通道长度前缀分帧；视频帧每帧一条单向流；含回环、指纹不匹配、未授权客户端三类集成测试
+
+Mac 端与 Windows 客户端目前是骨架，功能随 M0 在 Mac 上验证后补齐。

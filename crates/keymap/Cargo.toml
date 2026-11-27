@@ -1,0 +1,9 @@
+[package]
+name = "keymap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Windows 扫描码到 macOS 虚拟键码的映射"
+
+[dependencies]

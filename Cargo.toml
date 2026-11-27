@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proto",
+    "crates/keymap",
+    "crates/transport",
+    "crates/mac-agent",
+    "crates/win-client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+proto = { path = "crates/proto" }
+
+anyhow = "1"
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+sha2 = "0.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

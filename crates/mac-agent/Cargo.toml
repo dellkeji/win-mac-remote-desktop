@@ -1,0 +1,13 @@
+[package]
+name = "mac-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Mac 端远程代理（仅 macOS 编译）"
+
+[[bin]]
+name = "remote-agent"
+path = "src/main.rs"
+
+[dependencies]
