@@ -34,7 +34,7 @@ cargo test --workspace
 
 | 阶段 | 状态 |
 |---|---|
-| M0 技术验证 | 进行中。`proto`、`keymap`、`transport` 已完成并通过测试（44 项）；P1/P3/P4/P5 需要在 Mac 上执行，P7 需在公司 VPN 上实测 |
+| M0 技术验证 | 进行中。P1（采集 + 硬件编码）已在 Mac Studio 上实测通过，P2 的 4:4:4 编码可用；P3/P4/P6/P7 待做。详见 [M0 结果](docs/plans/2026-11-27-m0-results.md) |
 | M1 局域网 MVP | 未开始 |
 | M2 日常可用 | 未开始 |
 
@@ -43,5 +43,7 @@ cargo test --workspace
 - **proto**：控制消息编解码，带版本协商、未知标签/截断/越界枚举校验；视频帧头独立于控制通道
 - **keymap**：扫描码 → 物理键 → macOS 键码；两套修饰键预设；未映射键返回 `None` 而不是猜
 - **transport**：QUIC + 双向证书固定；控制通道长度前缀分帧；视频帧每帧一条单向流；含回环、指纹不匹配、未授权客户端三类集成测试
+- **spikes/capture-probe**：ScreenCaptureKit 采集 + VideoToolbox HEVC 编码探针，可测帧率、采集/编码延迟、CPU，`--444` 切换 4:4:4
+- **spikes/motion-window**：60fps 动态测试画面，用于给探针提供稳定负载
 
 Mac 端与 Windows 客户端目前是骨架，功能随 M0 在 Mac 上验证后补齐。

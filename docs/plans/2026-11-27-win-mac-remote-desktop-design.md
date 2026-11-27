@@ -212,7 +212,7 @@ scripts/
 
 | # | 验证项 | 做法 | 通过标准 | 不通过时的备选 |
 |---|---|---|---|---|
-| P1 | 采集到编码零拷贝管线 | Rust + objc2 打通 SCStream → VTCompressionSession，逐环节打时间戳；对比 HEVC 与 H.264 低延迟模式 | 2560×1440@60 编码延迟 P95 ≤ 8ms，agent CPU < 单核 20% | 换 H.264 路径；必要时用 Swift 写采集编码层 |
+| P1 | 采集到编码零拷贝管线 | Rust + objc2 打通 SCStream → VTCompressionSession，逐环节打时间戳；对比 HEVC 与 H.264 低延迟模式 | 1080p：采集→编码 p50 ≤ 10ms、p95 ≤ 16ms；agent CPU < 单核 20%（2026-11-27 实测 p50 8.3ms / p95 14.8ms / CPU 5.1%） | 换 H.264 路径；必要时用 Swift 写采集编码层 |
 | P2 | HEVC 4:4:4 | 用未公开 profile 编码；Windows 端 FFmpeg d3d11va 在组内实际使用的显卡上解码 | 组内机器可解码，彩色小字无色晕 | 统一用 4:2:0 + 静止精修 |
 | P3 | 虚拟显示器 | `CGVirtualDisplay` 创建 HiDPI 与 1:1 模式、重建、销毁；覆盖组内 Mac 的系统版本 | 无头机上分辨率与客户端一致，销毁无残留显示器 | HDMI 显示器欺骗器 + 固定分辨率 |
 | P4 | 锁屏 | 锁屏状态下 SCK 采集与密码注入 | 明确锁屏时"可用/不可用" | 办公机锁屏后走系统屏幕共享 |

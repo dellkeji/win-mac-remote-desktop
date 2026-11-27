@@ -4,3 +4,4 @@ Cargo.lock.orig
 .DS_Store
 rustup-init.exe
 dist/
+.dev/
