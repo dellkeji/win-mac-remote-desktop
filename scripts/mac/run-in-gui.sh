@@ -51,5 +51,6 @@ launchctl bootout "gui/$UID_NUM" "$PLIST" 2>/dev/null || true
 launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 sleep "$WAIT"
 launchctl bootout "gui/$UID_NUM" "$PLIST" 2>/dev/null || true
+rm -f "$PLIST"
 
 cat "$LOG"
