@@ -34,7 +34,7 @@ cargo test --workspace
 
 | 阶段 | 状态 |
 |---|---|
-| M0 技术验证 | 进行中。P1（采集 + 硬件编码）已在 Mac Studio 上实测通过，P2 的 4:4:4 编码可用；P3/P4/P6/P7 待做。详见 [M0 结果](docs/plans/2026-11-27-m0-results.md) |
+| M0 技术验证 | 进行中。P1（采集 + 硬件编码）与 P4（锁屏）已在 Mac Studio 上实测；P2 的 4:4:4 编码可用；P3/P6/P7 待做。详见 [M0 结果](docs/plans/2026-11-27-m0-results.md) |
 | M1 局域网 MVP | 未开始 |
 | M2 日常可用 | 未开始 |
 
@@ -45,5 +45,6 @@ cargo test --workspace
 - **transport**：QUIC + 双向证书固定；控制通道长度前缀分帧；视频帧每帧一条单向流；含回环、指纹不匹配、未授权客户端三类集成测试
 - **spikes/capture-probe**：ScreenCaptureKit 采集 + VideoToolbox HEVC 编码探针，可测帧率、采集/编码延迟、CPU，`--444` 切换 4:4:4
 - **spikes/motion-window**：60fps 动态测试画面，用于给探针提供稳定负载
+- **scripts/mac/run-in-gui.sh**：把任意程序放进用户 GUI 会话运行并回收日志。SSH 会话没有 WindowServer 权限，采集类程序必须这样启动
 
 Mac 端与 Windows 客户端目前是骨架，功能随 M0 在 Mac 上验证后补齐。

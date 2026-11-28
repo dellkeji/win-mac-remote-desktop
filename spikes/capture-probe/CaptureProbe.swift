@@ -9,6 +9,7 @@
 // 构建与运行见 scripts/mac/build-probe.sh 与 scripts/mac/run-probe.sh。
 
 import AppKit
+import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -191,18 +192,31 @@ private let hevcOutputCallback: VTCompressionOutputCallback = {
     encoder.handle(sampleBuffer: sampleBuffer, flags: flags)
 }
 
+private func dumpPNG(_ buffer: CVPixelBuffer, to path: String) {
+    let image = CIImage(cvPixelBuffer: buffer)
+    let context = CIContext()
+    guard let cgImage = context.createCGImage(image, from: image.extent) else { return }
+    let rep = NSBitmapImageRep(cgImage: cgImage)
+    guard let data = rep.representation(using: .png, properties: [:]) else { return }
+    try? data.write(to: URL(fileURLWithPath: path))
+    print("首帧已保存：\(path)")
+}
+
 // MARK: - 采集
 
 final class FrameSink: NSObject, SCStreamOutput {
     private let encoder: HEVCEncoder
+    private let dumpPath: String?
     private let lock = NSLock()
     private var completeFrames = 0
     private var firstPTS: Double?
     private var lastPTS: Double?
     private var captureLatenciesMS: [Double] = []
+    private var dumped = false
 
-    init(encoder: HEVCEncoder) {
+    init(encoder: HEVCEncoder, dumpPath: String?) {
         self.encoder = encoder
+        self.dumpPath = dumpPath
     }
 
     func stream(
@@ -220,6 +234,14 @@ final class FrameSink: NSObject, SCStreamOutput {
             return
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        lock.lock()
+        let shouldDump = !dumped && dumpPath != nil
+        if shouldDump { dumped = true }
+        lock.unlock()
+        if shouldDump, let path = dumpPath {
+            dumpPNG(pixelBuffer, to: path)
+        }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let now = CACurrentMediaTime()
@@ -272,6 +294,7 @@ struct CaptureProbe {
     static func main() async {
         let arguments = CommandLine.arguments
         let force444 = arguments.contains("--444")
+        let dumpPath: String? = arguments.contains("--dump") ? "/tmp/capture-probe.png" : nil
         let seconds: UInt64 = 5
 
         do {
@@ -305,7 +328,7 @@ struct CaptureProbe {
             }
 
             let filter = SCContentFilter(display: display, excludingWindows: [])
-            let sink = FrameSink(encoder: encoder)
+            let sink = FrameSink(encoder: encoder, dumpPath: dumpPath)
             let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
             try stream.addStreamOutput(
                 sink, type: .screen, sampleHandlerQueue: DispatchQueue(label: "capture"))
