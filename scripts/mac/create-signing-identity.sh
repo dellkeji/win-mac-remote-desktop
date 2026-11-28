@@ -24,6 +24,12 @@ fi
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
+if security find-identity -p codesigning 2>/dev/null | grep -q "$IDENTITY_NAME"; then
+  echo "已存在签名身份「$IDENTITY_NAME」，跳过创建："
+  security find-identity -p codesigning | grep "$IDENTITY_NAME"
+  exit 0
+fi
+
 cat > "$WORKDIR/openssl.cnf" <<'CONF'
 [req]
 distinguished_name = dn
