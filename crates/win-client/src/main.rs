@@ -5,6 +5,8 @@
 //!
 //! 首次运行会生成自己的身份文件并打印指纹，把它加进 Mac 端的 authorized_clients。
 
+mod audio;
+
 use anyhow::{anyhow, bail, Context, Result};
 use keymap::ScanCode;
 use openh264::decoder::Decoder;
@@ -164,6 +166,16 @@ fn main() -> Result<()> {
     let (welcome_tx, welcome_rx) = mpsc::channel::<(u16, u16)>();
     let (clip_tx, clip_rx) = mpsc::channel::<String>();
 
+    // 音频播放器必须留在主线程（cpal 的流不一定是 Send），写入端交给网络线程
+    let (_audio_player, audio_sink) = match audio::AudioPlayer::start() {
+        Some((player, sink)) => (Some(player), Some(sink)),
+        None => {
+            eprintln!("[audio] 没有可用的音频输出设备，本次不播放声音");
+            (None, None)
+        }
+    };
+
+    let audio_stats = audio_sink.clone();
     let addr = options.addr;
     let test_input = options.test_input;
     let bitrate_kbps = options.bitrate_kbps;
@@ -284,6 +296,12 @@ fn main() -> Result<()> {
             loop {
                 match transport::recv_frame(&connection).await {
                     Ok((header, payload)) => {
+                        if header.kind == proto::FrameKind::Audio {
+                            if let Some(sink) = &audio_sink {
+                                sink.push(header.width as u32, header.height as usize, &payload);
+                            }
+                            continue;
+                        }
                         if header.kind == proto::FrameKind::Clipboard {
                             if let Ok(text) = String::from_utf8(payload) {
                                 let _ = clip_tx.send(text);
@@ -512,6 +530,10 @@ fn main() -> Result<()> {
                 window_width,
                 window_height
             );
+            if let Some(sink) = &audio_stats {
+                let (chunks, peak) = sink.take_stats();
+                println!("音频：{chunks} 块，峰值 {peak}/32768");
+            }
             received_frames = 0;
             decoded_frames = 0;
             failed_frames = 0;

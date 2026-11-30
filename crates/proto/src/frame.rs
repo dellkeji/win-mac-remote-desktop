@@ -15,6 +15,8 @@ pub enum FrameKind {
     Cursor,
     /// 剪贴板文本（Mac → Windows）。复用帧通道，避免额外的进程间管道。
     Clipboard,
+    /// 音频：交错 s16le PCM。帧头 width = 采样率，height = 声道数。
+    Audio,
 }
 
 impl FrameKind {
@@ -23,6 +25,7 @@ impl FrameKind {
             Self::Video => 0,
             Self::Cursor => 1,
             Self::Clipboard => 2,
+            Self::Audio => 3,
         }
     }
 
@@ -31,6 +34,7 @@ impl FrameKind {
             0 => Some(Self::Video),
             1 => Some(Self::Cursor),
             2 => Some(Self::Clipboard),
+            3 => Some(Self::Audio),
             _ => None,
         }
     }

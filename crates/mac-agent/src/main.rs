@@ -78,6 +78,7 @@ struct HelperHandle {
     commands: std_mpsc::Sender<String>,
     frames: watch::Receiver<Option<Arc<Vec<u8>>>>,
     clips: tokio::sync::broadcast::Sender<String>,
+    audio: tokio::sync::broadcast::Sender<Arc<Vec<u8>>>,
 }
 
 impl Helper {
@@ -107,6 +108,9 @@ impl Helper {
         let (frame_tx, frame_rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
         let (clip_tx, _) = tokio::sync::broadcast::channel::<String>(32);
         let clip_tx_thread = clip_tx.clone();
+        // 音频块每 10ms 左右一个，客户端慢时旧块直接被广播通道丢弃，不会无限堆积
+        let (audio_tx, _) = tokio::sync::broadcast::channel::<Arc<Vec<u8>>>(64);
+        let audio_tx_thread = audio_tx.clone();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
@@ -132,6 +136,9 @@ impl Helper {
                             let _ = clip_tx_thread.send(text);
                         }
                     }
+                    Ok((header, _)) if header.kind == proto::FrameKind::Audio => {
+                        let _ = audio_tx_thread.send(Arc::new(buf));
+                    }
                     _ => {
                         let _ = frame_tx.send(Some(Arc::new(buf)));
                     }
@@ -145,6 +152,7 @@ impl Helper {
                 commands: command_tx,
                 frames: frame_rx,
                 clips: clip_tx,
+                audio: audio_tx,
             },
         })
     }
@@ -272,6 +280,7 @@ async fn handle_session(
     let (connection, mut control) = session.split();
     let mut frames = helper.frames.clone();
     let mut clips = helper.clips.subscribe();
+    let mut audio = helper.audio.subscribe();
 
     // 屏幕静止时 ScreenCaptureKit 不出帧，新连接会一直黑屏；先补发缓存里的最后一帧
     let cached = frames.borrow().clone();
@@ -293,6 +302,19 @@ async fn handle_session(
                     if let Err(error) = transport::send_frame(&connection, &header, payload).await {
                         return Err(error).context("发送帧失败");
                     }
+                }
+            }
+            chunk = audio.recv() => {
+                match chunk {
+                    Ok(data) => {
+                        let (header, payload) = FrameHeader::decode(&data)?;
+                        if let Err(error) = transport::send_frame(&connection, &header, payload).await {
+                            return Err(error).context("发送音频失败");
+                        }
+                    }
+                    // 落后太多时跳过旧块，保持低延迟
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             clip = clips.recv() => {

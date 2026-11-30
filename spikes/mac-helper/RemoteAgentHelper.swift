@@ -46,6 +46,77 @@ private func putVarint(_ value: UInt64, into bytes: inout [UInt8]) {
 private enum FrameKind: UInt8 {
     case video = 0
     case clipboard = 2
+    /// 音频：交错 s16le PCM，帧头 width = 采样率，height = 声道数。
+    case audio = 3
+}
+
+/// 多个线程（编码回调、剪贴板轮询、音频回调）都要写 stdout，
+/// 必须整帧一次写出，否则帧边界会被交错写入破坏。
+private let outputLock = NSLock()
+
+private func emitFrame(header: [UInt8], body: Data) {
+    var packet = Data(capacity: 4 + header.count + body.count)
+    var total = UInt32(header.count + body.count).bigEndian
+    packet.append(Data(bytes: &total, count: 4))
+    packet.append(contentsOf: header)
+    packet.append(body)
+    outputLock.lock()
+    output.write(packet)
+    outputLock.unlock()
+}
+
+/// 把 ScreenCaptureKit 给的音频（通常是 Float32 非交错）转成交错 s16le。
+private func interleavedPCM16(from sampleBuffer: CMSampleBuffer) -> (data: Data, channels: Int)? {
+    guard
+        let format = CMSampleBufferGetFormatDescription(sampleBuffer),
+        let asbdPointer = CMAudioFormatDescriptionGetStreamBasicDescription(format)
+    else { return nil }
+    let asbd = asbdPointer.pointee
+    guard asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0, asbd.mBitsPerChannel == 32 else {
+        return nil
+    }
+    let channels = Int(asbd.mChannelsPerFrame)
+    let frames = CMSampleBufferGetNumSamples(sampleBuffer)
+    guard channels > 0, frames > 0 else { return nil }
+
+    var sizeNeeded = 0
+    CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer, bufferListSizeNeededOut: &sizeNeeded, bufferListOut: nil,
+        bufferListSize: 0, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+        flags: 0, blockBufferOut: nil)
+    guard sizeNeeded > 0 else { return nil }
+
+    let raw = UnsafeMutableRawPointer.allocate(byteCount: sizeNeeded, alignment: 16)
+    defer { raw.deallocate() }
+    let list = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
+    var block: CMBlockBuffer?
+    let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer, bufferListSizeNeededOut: nil, bufferListOut: list,
+        bufferListSize: sizeNeeded, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+        flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, blockBufferOut: &block)
+    guard status == noErr else { return nil }
+
+    let buffers = UnsafeMutableAudioBufferListPointer(list)
+    let planar = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
+    var samples = [Int16](repeating: 0, count: frames * channels)
+    for channel in 0..<channels {
+        let source: UnsafeMutablePointer<Float>?
+        if planar {
+            guard channel < buffers.count else { continue }
+            source = buffers[channel].mData?.assumingMemoryBound(to: Float.self)
+        } else {
+            source = buffers[0].mData?.assumingMemoryBound(to: Float.self)
+        }
+        guard let source else { continue }
+        for index in 0..<frames {
+            let value = planar ? source[index] : source[index * channels + channel]
+            let clamped = max(-1.0, min(1.0, value))
+            samples[index * channels + channel] = Int16(clamped * 32767.0)
+        }
+    }
+    let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
+    _ = block
+    return (data, channels)
 }
 
 private func writeFrameHeader(
@@ -189,13 +260,9 @@ final class Encoder {
         frameId += 1
         let header = writeFrameHeader(
             frameId: frameId, ptsUS: ptsUS, width: width, height: height, keyframe: keyframe)
-        var total = UInt32(header.count + parameterSets.count + length).bigEndian
-        output.write(Data(bytes: &total, count: 4))
-        output.write(Data(header))
-        if !parameterSets.isEmpty {
-            output.write(parameterSets)
-        }
-        output.write(Data(bytes: pointer, count: length))
+        var body = parameterSets
+        body.append(Data(bytes: pointer, count: length))
+        emitFrame(header: header, body: body)
     }
 
     private func h264ParameterSets(from format: CMFormatDescription) -> [Data] {
@@ -294,10 +361,16 @@ final class App: NSObject, SCStreamOutput {
         configuration.queueDepth = 3
         configuration.showsCursor = true
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        configuration.capturesAudio = true
+        configuration.sampleRate = 48_000
+        configuration.channelCount = 2
+        configuration.excludesCurrentProcessAudio = true
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "capture"))
+        try stream.addStreamOutput(
+            self, type: .audio, sampleHandlerQueue: DispatchQueue(label: "capture-audio"))
         self.stream = stream
         try await stream.startCapture()
         log("采集已启动")
@@ -308,7 +381,12 @@ final class App: NSObject, SCStreamOutput {
         didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
         of type: SCStreamOutputType
     ) {
-        guard type == .screen, sampleBuffer.isValid else { return }
+        guard sampleBuffer.isValid else { return }
+        if type == .audio {
+            sendAudio(sampleBuffer)
+            return
+        }
+        guard type == .screen else { return }
         guard
             let attachments = CMSampleBufferGetSampleAttachmentsArray(
                 sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
@@ -317,6 +395,18 @@ final class App: NSObject, SCStreamOutput {
         else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         encoder.encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+    }
+
+    private var audioFrameId: UInt64 = 0
+
+    private func sendAudio(_ sampleBuffer: CMSampleBuffer) {
+        guard let (data, channels) = interleavedPCM16(from: sampleBuffer) else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        audioFrameId += 1
+        let header = writeFrameHeader(
+            frameId: audioFrameId, ptsUS: UInt64(max(0, pts.seconds) * 1_000_000),
+            width: 48_000, height: channels, keyframe: false, kind: .audio)
+        emitFrame(header: header, body: data)
     }
 
     /// 静止屏幕时 ScreenCaptureKit 不出帧，这里用 SCScreenshotManager 抓一帧补上
@@ -371,10 +461,7 @@ final class App: NSObject, SCStreamOutput {
                 let header = writeFrameHeader(
                     frameId: 0, ptsUS: 0, width: 0, height: 0, keyframe: false,
                     kind: FrameKind.clipboard)
-                var total = UInt32(header.count + payload.count).bigEndian
-                output.write(Data(bytes: &total, count: 4))
-                output.write(Data(header))
-                output.write(payload)
+                emitFrame(header: header, body: payload)
             }
         }
     }
