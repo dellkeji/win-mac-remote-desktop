@@ -16,6 +16,8 @@ publish = false
 
 [workspace.dependencies]
 proto = { path = "crates/proto" }
+keymap = { path = "crates/keymap" }
+transport = { path = "crates/transport" }
 
 anyhow = "1"
 

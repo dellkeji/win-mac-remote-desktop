@@ -97,7 +97,56 @@ impl Identity {
     pub fn fingerprint(&self) -> Fingerprint {
         self.fingerprint
     }
+
+    /// 证书 DER，用于落盘。
+    pub fn cert_der(&self) -> &[u8] {
+        self.cert.as_ref()
+    }
+
+    /// PKCS#8 私钥 DER，用于落盘。注意不要提交到仓库。
+    pub fn key_der(&self) -> &[u8] {
+        self.key.secret_pkcs8_der()
+    }
+
+    /// 从落盘的 DER 恢复身份。
+    pub fn from_der(cert_der: Vec<u8>, key_der: Vec<u8>) -> Result<Self> {
+        let cert = CertificateDer::from(cert_der);
+        let key = PrivatePkcs8KeyDer::from(key_der);
+        let fingerprint = Fingerprint::of_cert(&cert);
+        Ok(Self {
+            cert,
+            key,
+            fingerprint,
+        })
+    }
+
+    /// 从目录加载身份，不存在则生成并写入（权限 0600）。
+    pub fn load_or_create(dir: &std::path::Path) -> Result<Self> {
+        let cert_path = dir.join("identity.cert.der");
+        let key_path = dir.join("identity.key.der");
+        if cert_path.exists() && key_path.exists() {
+            let cert = std::fs::read(&cert_path).context("读取证书失败")?;
+            let key = std::fs::read(&key_path).context("读取私钥失败")?;
+            return Self::from_der(cert, key);
+        }
+
+        let identity = Self::generate("win-mac-remote")?;
+        std::fs::create_dir_all(dir).context("创建配置目录失败")?;
+        std::fs::write(&cert_path, identity.cert_der()).context("写入证书失败")?;
+        std::fs::write(&key_path, identity.key_der()).context("写入私钥失败")?;
+        restrict_permissions(&key_path);
+        Ok(identity)
+    }
 }
+
+#[cfg(unix)]
+fn restrict_permissions(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_permissions(_path: &std::path::Path) {}
 
 impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

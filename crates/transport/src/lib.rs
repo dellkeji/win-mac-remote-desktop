@@ -11,7 +11,7 @@ pub mod session;
 pub mod verify;
 
 pub use identity::{Fingerprint, Identity};
-pub use session::Session;
+pub use session::{recv_frame, send_frame, ControlChannel, Session};
 pub use verify::{AllowListClientVerifier, PinnedServerVerifier};
 
 use anyhow::{anyhow, Context, Result};

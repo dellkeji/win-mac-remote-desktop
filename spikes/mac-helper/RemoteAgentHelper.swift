@@ -1,0 +1,356 @@
+// Mac 端采集编码助手。
+//
+// 由 Rust 主进程拉起，负责：
+//   - ScreenCaptureKit 采集屏幕
+//   - VideoToolbox H.264 硬编（实时模式、无 B 帧）
+//   - 把编码帧按"长度前缀 + proto 帧头 + 数据"写到 stdout
+//   - 从 stdin 读取文本命令并注入键鼠事件
+//
+// 之所以分成独立进程：Swift 处理 ScreenCaptureKit/VideoToolbox/CGEvent 比 Rust 直接
+// 调 objc2 更省事，而且主进程（Rust）只管网络与协议，职责清晰。
+//
+// stdin 命令（每行一条）：
+//   vk <macOS 虚拟键码> <0|1>   按下/抬起一个键
+//   move <x> <y>                移动鼠标（屏幕像素坐标）
+//   click <0|1> <0|1>           左键按下/抬起
+//   wheel <dx> <dy>             滚轮（像素单位）
+//   keyframe                    下一帧强制关键帧
+//   quit                        退出
+
+import AppKit
+import CoreMedia
+import CoreVideo
+import Foundation
+import ScreenCaptureKit
+import VideoToolbox
+
+// MARK: - 帧输出
+
+private let output = FileHandle.standardOutput
+private let errorOutput = FileHandle.standardError
+
+private func log(_ message: String) {
+    errorOutput.write(Data((message + "\n").utf8))
+}
+
+private func putVarint(_ value: UInt64, into bytes: inout [UInt8]) {
+    var remaining = value
+    repeat {
+        var byte = UInt8(remaining & 0x7F)
+        remaining >>= 7
+        if remaining != 0 { byte |= 0x80 }
+        bytes.append(byte)
+    } while remaining != 0
+}
+
+private func writeFrameHeader(
+    frameId: UInt64, ptsUS: UInt64, width: Int, height: Int, keyframe: Bool
+) -> [UInt8] {
+    var header: [UInt8] = [0]  // 0 = 视频帧
+    putVarint(frameId, into: &header)
+    putVarint(ptsUS, into: &header)
+    putVarint(UInt64(width), into: &header)
+    putVarint(UInt64(height), into: &header)
+    header.append(keyframe ? 1 : 0)
+    return header
+}
+
+// MARK: - 编码器
+
+final class Encoder {
+    private var session: VTCompressionSession?
+    private let width: Int
+    private let height: Int
+    private var frameId: UInt64 = 0
+    private var forceKeyframe = false
+    private let lock = NSLock()
+
+    init(width: Int, height: Int, bitrate: Int, fps: Int) {
+        self.width = width
+        self.height = height
+
+        let specification: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true
+        ]
+        let attributes: [CFString: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        ]
+        var created: VTCompressionSession?
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(width),
+            height: Int32(height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: specification as CFDictionary,
+            imageBufferAttributes: attributes as CFDictionary,
+            compressedDataAllocator: nil,
+            outputCallback: encodeCallback,
+            refcon: context,
+            compressionSessionOut: &created
+        )
+        guard status == noErr, let session = created else {
+            log("创建 H.264 编码器失败：\(status)")
+            return
+        }
+        self.session = session
+
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(
+            session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        // 每帧都是关键帧：先保证解码端不依赖参考链，链路跑通后再改回长 GOP
+        VTSessionSetProperty(
+            session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 1))
+        VTSessionSetProperty(
+            session, key: kVTCompressionPropertyKey_AllowTemporalCompression,
+            value: kCFBooleanFalse)
+        VTSessionSetProperty(
+            session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+        VTSessionSetProperty(
+            session, key: kVTCompressionPropertyKey_AverageBitRate,
+            value: NSNumber(value: bitrate))
+        VTCompressionSessionPrepareToEncodeFrames(session)
+    }
+
+    func requestKeyframe() {
+        lock.lock()
+        forceKeyframe = true
+        lock.unlock()
+    }
+
+    func encode(_ buffer: CVPixelBuffer, pts: CMTime) {
+        guard let session else { return }
+        lock.lock()
+        let force = forceKeyframe
+        forceKeyframe = false
+        lock.unlock()
+        let properties: CFDictionary? =
+            force ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        VTCompressionSessionEncodeFrame(
+            session,
+            imageBuffer: buffer,
+            presentationTimeStamp: pts,
+            duration: .invalid,
+            frameProperties: properties,
+            sourceFrameRefcon: nil,
+            infoFlagsOut: nil
+        )
+    }
+
+    fileprivate func handle(sampleBuffer: CMSampleBuffer, flags: VTEncodeInfoFlags) {
+        guard !flags.contains(.frameDropped) else { return }
+        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        var length = 0
+        var pointer: UnsafeMutablePointer<Int8>?
+        let status = CMBlockBufferGetDataPointer(
+            block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length,
+            dataPointerOut: &pointer)
+        guard status == kCMBlockBufferNoErr, let pointer, length > 0 else { return }
+
+        var keyframe = true
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
+            let first = attachments.first,
+            let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool
+        {
+            keyframe = !notSync
+        }
+
+        // SPS/PPS 在格式描述里，不在码流里。关键帧前补发一次，否则解码器起不来。
+        var parameterSets = Data()
+        if keyframe, let format = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            for set in h264ParameterSets(from: format) {
+                var setLength = UInt32(set.count).bigEndian
+                parameterSets.append(Data(bytes: &setLength, count: 4))
+                parameterSets.append(set)
+            }
+        }
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let ptsUS = UInt64(max(0, pts.seconds) * 1_000_000)
+
+        frameId += 1
+        let header = writeFrameHeader(
+            frameId: frameId, ptsUS: ptsUS, width: width, height: height, keyframe: keyframe)
+        var total = UInt32(header.count + parameterSets.count + length).bigEndian
+        output.write(Data(bytes: &total, count: 4))
+        output.write(Data(header))
+        if !parameterSets.isEmpty {
+            output.write(parameterSets)
+        }
+        output.write(Data(bytes: pointer, count: length))
+    }
+
+    private func h264ParameterSets(from format: CMFormatDescription) -> [Data] {
+        var count = 0
+        guard
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                format, parameterSetIndex: 0, parameterSetPointerOut: nil,
+                parameterSetSizeOut: nil, parameterSetCountOut: &count,
+                nalUnitHeaderLengthOut: nil) == noErr
+        else { return [] }
+
+        var sets: [Data] = []
+        for index in 0..<count {
+            var pointer: UnsafePointer<UInt8>?
+            var size = 0
+            guard
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    format, parameterSetIndex: index, parameterSetPointerOut: &pointer,
+                    parameterSetSizeOut: &size, parameterSetCountOut: nil,
+                    nalUnitHeaderLengthOut: nil) == noErr,
+                let pointer, size > 0
+            else { continue }
+            sets.append(Data(bytes: pointer, count: size))
+        }
+        return sets
+    }
+}
+
+private let encodeCallback: VTCompressionOutputCallback = {
+    refcon, _, status, flags, sampleBuffer in
+    guard let refcon, status == noErr, let sampleBuffer else { return }
+    let encoder = Unmanaged<Encoder>.fromOpaque(refcon).takeUnretainedValue()
+    encoder.handle(sampleBuffer: sampleBuffer, flags: flags)
+}
+
+// MARK: - 输入注入
+
+private func postKey(code: UInt16, pressed: Bool) {
+    let source = CGEventSource(stateID: .hidSystemState)
+    CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: pressed)?
+        .post(tap: .cghidEventTap)
+}
+
+private func postMouseMove(x: Double, y: Double) {
+    let source = CGEventSource(stateID: .hidSystemState)
+    CGEvent(
+        mouseEventSource: source, mouseType: .mouseMoved,
+        mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left
+    )?.post(tap: .cghidEventTap)
+}
+
+private func postClick(pressed: Bool) {
+    let source = CGEventSource(stateID: .hidSystemState)
+    let location = CGEvent(source: nil)?.location ?? .zero
+    let type: CGEventType = pressed ? .leftMouseDown : .leftMouseUp
+    CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: location, mouseButton: .left)?
+        .post(tap: .cghidEventTap)
+}
+
+private func postWheel(dx: Int32, dy: Int32) {
+    let source = CGEventSource(stateID: .hidSystemState)
+    CGEvent(
+        scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+        wheel1: dy, wheel2: dx, wheel3: 0
+    )?.post(tap: .cghidEventTap)
+}
+
+// MARK: - 主流程
+
+final class App: NSObject, SCStreamOutput {
+    private var stream: SCStream?
+    private let encoder: Encoder
+    private var running = true
+
+    init(encoder: Encoder) {
+        self.encoder = encoder
+    }
+
+    func start() async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(
+            false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first else {
+            log("没有可用显示器")
+            return
+        }
+        log("采集显示器 \(display.displayID) \(display.width)x\(display.height)")
+
+        let configuration = SCStreamConfiguration()
+        configuration.width = display.width
+        configuration.height = display.height
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+        configuration.queueDepth = 3
+        configuration.showsCursor = true
+        configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "capture"))
+        self.stream = stream
+        try await stream.startCapture()
+        log("采集已启动")
+    }
+
+    func stream(
+        _ stream: SCStream,
+        didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+        of type: SCStreamOutputType
+    ) {
+        guard type == .screen, sampleBuffer.isValid else { return }
+        guard
+            let attachments = CMSampleBufferGetSampleAttachmentsArray(
+                sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+            let status = attachments.first?[.status] as? Int,
+            status == SCFrameStatus.complete.rawValue
+        else { return }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        encoder.encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+    }
+
+    func handleCommand(_ line: String) {
+        let parts = line.split(separator: " ").map(String.init)
+        guard let command = parts.first else { return }
+        switch command {
+        case "vk":
+            guard parts.count >= 3, let code = UInt16(parts[1]) else { return }
+            postKey(code: code, pressed: parts[2] == "1")
+        case "move":
+            guard parts.count >= 3, let x = Double(parts[1]), let y = Double(parts[2]) else { return }
+            postMouseMove(x: x, y: y)
+        case "click":
+            guard parts.count >= 2 else { return }
+            postClick(pressed: parts[1] == "1")
+        case "wheel":
+            guard parts.count >= 3, let dx = Int32(parts[1]), let dy = Int32(parts[2]) else { return }
+            postWheel(dx: dx, dy: dy)
+        case "keyframe":
+            encoder.requestKeyframe()
+        case "quit":
+            running = false
+            exit(0)
+        default:
+            log("未知命令：\(line)")
+        }
+    }
+}
+
+@main
+struct Helper {
+    static func main() {
+        let fps = 30
+        let bitrate = 25_000_000
+        let encoder = Encoder(width: 1920, height: 1080, bitrate: bitrate, fps: fps)
+        let app = App(encoder: encoder)
+
+        // stdin 读命令
+        DispatchQueue.global(qos: .userInitiated).async {
+            while let line = readLine(strippingNewline: true) {
+                app.handleCommand(line)
+            }
+            exit(0)
+        }
+
+        Task {
+            do {
+                try await app.start()
+            } catch {
+                log("启动失败：\(error)")
+                exit(1)
+            }
+        }
+
+        RunLoop.main.run()
+    }
+}

@@ -11,3 +11,8 @@ name = "remote-agent"
 path = "src/main.rs"
 
 [dependencies]
+proto.workspace = true
+transport.workspace = true
+keymap.workspace = true
+anyhow.workspace = true
+tokio.workspace = true

@@ -5,3 +5,6 @@ Cargo.lock.orig
 rustup-init.exe
 dist/
 .dev/
+frames/
+first-frame.h264
+all.h264

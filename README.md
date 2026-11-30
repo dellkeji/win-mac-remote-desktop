@@ -48,3 +48,42 @@ cargo test --workspace
 - **scripts/mac/run-in-gui.sh**：把任意程序放进用户 GUI 会话运行并回收日志。SSH 会话没有 WindowServer 权限，采集类程序必须这样启动
 
 Mac 端与 Windows 客户端目前是骨架，功能随 M0 在 Mac 上验证后补齐。
+
+## 跑起来（当前可用的最小闭环）
+
+已打通：Mac 采集 → H.264 硬编 → QUIC → Windows 解码显示，Windows 键鼠 → QUIC → Mac 注入。
+暂未做：剪贴板、音频、多显示器、P 帧（当前每帧都是关键帧，带宽偏高）。
+
+### 1. Mac 端
+
+```bash
+# 首次：构建（需要 Xcode 命令行工具）
+bash scripts/mac/create-signing-identity.sh      # 生成固定签名证书（只需一次）
+KEYCHAIN_PASSWORD=<登录密码> bash scripts/mac/create-signing-identity.sh
+CODESIGN_IDENTITY=<证书哈希> bash scripts/mac/build-agent.sh
+
+# 授权客户端：把客户端指纹写进去
+mkdir -p ~/.config/win-mac-remote
+echo <客户端指纹> >> ~/.config/win-mac-remote/authorized_clients
+
+# 启动（LaunchAgent，监听 40443）
+PORT=40443 bash scripts/mac/start-agent.sh
+tail -f ~/Library/Logs/remote-agent/agent.log   # 看指纹与连接日志
+
+# 停止
+bash scripts/mac/start-agent.sh --stop
+```
+
+首次需要人工在"系统设置 → 隐私与安全性"里授予**屏幕与系统音频录制**和**辅助功能**（可用系统自带屏幕共享远程操作）。
+
+### 2. Windows 端
+
+```bash
+cargo build --release -p win-client
+./target/release/win-client.exe --print                     # 拿到本机指纹，填到 Mac 端
+./target/release/win-client.exe --addr <Mac IP>:40443 --expect <Mac 端指纹>
+```
+
+窗口出现后**点一下窗口**让它获得焦点，再用键盘输入。`--test-input` 会在连接后自动发几个按键，用于自检注入链路。
+
+

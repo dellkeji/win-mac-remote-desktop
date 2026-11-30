@@ -11,3 +11,10 @@ name = "win-client"
 path = "src/main.rs"
 
 [dependencies]
+proto.workspace = true
+transport.workspace = true
+keymap.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+minifb = "0.27"
+openh264 = "0.6"
