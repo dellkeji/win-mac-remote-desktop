@@ -294,6 +294,7 @@ fn main() -> Result<()> {
     let mut clipboard = arboard::Clipboard::new().ok();
     let mut last_clipboard = String::new();
     let mut last_clipboard_poll = Instant::now();
+    let mut positioned = false;
     let mut seen_keyframe = false;
     let mut last_stats = Instant::now();
 
@@ -430,6 +431,11 @@ fn main() -> Result<()> {
         }
 
         window.update_with_buffer(&buffer, window_width, window_height)?;
+        // 有些系统会在首次显示后重新摆放窗口，这里再纠正一次
+        if !positioned {
+            positioned = true;
+            window.set_position(40, 40);
+        }
 
         if last_stats.elapsed() > Duration::from_secs(5) {
             let seconds = last_stats.elapsed().as_secs_f64();
