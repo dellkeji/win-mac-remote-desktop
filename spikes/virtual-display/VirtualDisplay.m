@@ -15,6 +15,7 @@
 // - 创建后不要再用 CGDisplaySetDisplayMode 改模式，否则句柄释放后显示器删不掉
 // - 每块新显示器会在 /Library/ColorSync/Profiles/Displays 留一个 ICC 文件，名字要稳定
 
+#include <unistd.h>
 #import "VirtualDisplay.h"
 
 #import <CoreGraphics/CoreGraphics.h>
@@ -56,7 +57,10 @@ uint32_t VDCreateDisplay(const char *name, int width, int height, bool hiDPI, in
         [descriptor setValue:@(height) forKey:@"maxPixelsHigh"];
         [descriptor setValue:[NSValue valueWithSize:CGSizeMake(width / 2.0, height / 2.0)]
                       forKey:@"sizeInMillimeters"];
-        [descriptor setValue:@(0x574D52u) forKey:@"serialNum"];
+        // 序列号随进程和尺寸变化：同一台机器上要同时存在多块虚拟屏时，
+        // 相同的 serial/product 会被系统拒绝（initWithDescriptor 返回空）。
+        uint32_t serial = 0x574D5200u + (uint32_t)(width * 31 + height) + (uint32_t)getpid() * 7;
+        [descriptor setValue:@(serial) forKey:@"serialNum"];
         [descriptor setValue:@(0x574D52u) forKey:@"productID"];
         [descriptor setValue:@(0x1234u) forKey:@"vendorID"];
         [descriptor setValue:[NSValue valueWithPoint:CGPointMake(0.64, 0.33)] forKey:@"redPrimary"];

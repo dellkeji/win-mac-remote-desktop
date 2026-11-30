@@ -32,6 +32,10 @@ struct Options {
     dir: PathBuf,
     test_input: bool,
     bitrate_kbps: u32,
+    /// 启动时选哪块显示器（序号从 0 起）。
+    display: u8,
+    /// 调试：运行若干秒后把窗口缓冲区存成 PPM 并退出（锁屏、无法截屏时用来验证画面）。
+    snapshot: Option<(PathBuf, u64)>,
 }
 
 impl Options {
@@ -48,10 +52,18 @@ impl Options {
         let mut print_only = false;
         let mut test_input = false;
         let mut bitrate_kbps = 12_000u32;
+        let mut display = 0u8;
+        let mut snapshot = None;
         while let Some(argument) = args.next() {
             match argument.as_str() {
                 "--print" => print_only = true,
                 "--test-input" => test_input = true,
+                "--snapshot" => {
+                    let path = PathBuf::from(args.next().context("--snapshot 缺少路径")?);
+                    let seconds = args.next().context("--snapshot 缺少秒数")?.parse()?;
+                    snapshot = Some((path, seconds));
+                }
+                "--display" => display = args.next().context("--display 缺少参数")?.parse()?,
                 "--bitrate" => bitrate_kbps = args.next().context("--bitrate 缺少参数")?.parse()?,
                 "--addr" => {
                     addr = Some(
@@ -82,6 +94,8 @@ impl Options {
             dir,
             test_input,
             bitrate_kbps,
+            display,
+            snapshot,
         })
     }
 }
@@ -184,6 +198,8 @@ fn main() -> Result<()> {
     let addr = options.addr;
     let test_input = options.test_input;
     let bitrate_kbps = options.bitrate_kbps;
+    let initial_display = options.display;
+    let snapshot = options.snapshot.clone();
     let expect = options.expect;
     let dir = options.dir.clone();
     std::thread::spawn(move || {
@@ -271,6 +287,11 @@ fn main() -> Result<()> {
                 max_bitrate_kbps: bitrate_kbps,
             });
             let _ = control.send_control(&quality).await;
+            if initial_display != 0 {
+                let _ = control
+                    .send_control(&Message::SelectDisplay(initial_display))
+                    .await;
+            }
 
             let (mut control_sender, mut control_receiver) = control.split_channels();
 
@@ -372,6 +393,13 @@ fn main() -> Result<()> {
     let mut topmost_released = false;
     let mut seen_keyframe = false;
     let mut last_stats = Instant::now();
+    // 当前远端画面尺寸以帧头为准：切换显示器后分辨率可能不同
+    let mut remote_width = screen_width as usize;
+    let mut remote_height = screen_height as usize;
+    let mut current_display = initial_display;
+    let mut title_dirty = true;
+    // Ctrl+Alt+数字被当作快捷键吞掉，对应的抬起事件也不转发
+    let mut swallowed: Vec<minifb::Key> = Vec::new();
 
     while window.is_open() && !window.is_key_down(minifb::Key::Escape) {
         // 队列里的每一帧都要送进解码器（P 帧依赖前一帧），但只渲染最后一帧
@@ -381,6 +409,17 @@ fn main() -> Result<()> {
         }
         let pending_count = pending.len();
         for (index, (header, payload)) in pending.into_iter().enumerate() {
+            let frame_size = (header.width as usize, header.height as usize);
+            if frame_size.0 > 0 && frame_size != (remote_width, remote_height) {
+                // 换了显示器：SPS 变了，旧解码器的参考链作废，重建并等关键帧
+                remote_width = frame_size.0;
+                remote_height = frame_size.1;
+                decoder = Decoder::new().context("重建 H.264 解码器失败")?;
+                seen_keyframe = false;
+                buffer.fill(0);
+                title_dirty = true;
+                eprintln!("[display] 远端画面变为 {remote_width}x{remote_height}");
+            }
             // 关键帧之前的帧解码器起不来，先跳过
             if !seen_keyframe {
                 if !header.keyframe {
@@ -429,6 +468,25 @@ fn main() -> Result<()> {
 
         // 键盘：事件驱动，直接转发按下/抬起
         while let Ok((key, pressed)) = key_rx.try_recv() {
+            if pressed {
+                if let Some(index) = display_hotkey(key) {
+                    let ctrl = window.is_key_down(minifb::Key::LeftCtrl)
+                        || window.is_key_down(minifb::Key::RightCtrl);
+                    let alt = window.is_key_down(minifb::Key::LeftAlt)
+                        || window.is_key_down(minifb::Key::RightAlt);
+                    if ctrl && alt {
+                        eprintln!("[display] 切换到显示器 {}", index + 1);
+                        current_display = index;
+                        title_dirty = true;
+                        let _ = input_tx.send(Message::SelectDisplay(index));
+                        swallowed.push(key);
+                        continue;
+                    }
+                }
+            } else if let Some(position) = swallowed.iter().position(|k| *k == key) {
+                swallowed.remove(position);
+                continue;
+            }
             if let Some(scan) = scan_code_for(key) {
                 eprintln!("[input] {key:?} pressed={pressed}");
                 let _ = input_tx.send(Message::Input(InputEvent::Key {
@@ -441,10 +499,15 @@ fn main() -> Result<()> {
 
         // 鼠标位置：窗口坐标映射回远端像素
         if let Some((x, y)) = window.get_mouse_pos(minifb::MouseMode::Discard) {
-            let scale_x = screen_width as f32 / window_width as f32;
-            let scale_y = screen_height as f32 / window_height as f32;
-            let remote_x = (x * scale_x) as i32;
-            let remote_y = (y * scale_y) as i32;
+            // 画面可能带黑边（宽高比不同），先扣掉偏移再按显示区域缩放
+            let (view_x, view_y, view_w, view_h) =
+                viewport(window_width, window_height, remote_width, remote_height);
+            let remote_x = (((x - view_x as f32) * remote_width as f32 / view_w.max(1) as f32)
+                .clamp(0.0, remote_width.saturating_sub(1) as f32))
+                as i32;
+            let remote_y = (((y - view_y as f32) * remote_height as f32 / view_h.max(1) as f32)
+                .clamp(0.0, remote_height.saturating_sub(1) as f32))
+                as i32;
             if (remote_x, remote_y) != previous_mouse {
                 previous_mouse = (remote_x, remote_y);
                 let _ = input_tx.send(Message::Input(InputEvent::MouseMove {
@@ -508,6 +571,35 @@ fn main() -> Result<()> {
             }
         }
 
+        if let Some((path, seconds)) = &snapshot {
+            if started.elapsed() > Duration::from_secs(*seconds) {
+                let mut data = format!("P6\n{window_width} {window_height}\n255\n").into_bytes();
+                for pixel in &buffer {
+                    data.extend_from_slice(&[
+                        (pixel >> 16) as u8,
+                        (pixel >> 8) as u8,
+                        *pixel as u8,
+                    ]);
+                }
+                std::fs::write(path, data).context("写快照失败")?;
+                println!(
+                    "快照已写入 {}，远端 {remote_width}x{remote_height}",
+                    path.display()
+                );
+                return Ok(());
+            }
+        }
+
+        if title_dirty {
+            title_dirty = false;
+            window.set_title(&format!(
+                "win-mac-remote - 显示器 {}（{}x{}，Ctrl+Alt+数字切换）",
+                current_display + 1,
+                remote_width,
+                remote_height
+            ));
+        }
+
         window.update_with_buffer(&buffer, window_width, window_height)?;
         // 有些系统会在首次显示后重新摆放窗口，这里再纠正一次
         // 启动后两秒内持续纠正位置：Windows 有时会在显示后重新摆放窗口
@@ -550,7 +642,49 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// 把远端 RGB 画面缩放到窗口缓冲区。
+/// 远端画面在窗口里的显示区域 (x, y, 宽, 高)：保持宽高比、居中，多出来的部分是黑边。
+fn viewport(
+    window_width: usize,
+    window_height: usize,
+    remote_width: usize,
+    remote_height: usize,
+) -> (usize, usize, usize, usize) {
+    if remote_width == 0 || remote_height == 0 {
+        return (0, 0, window_width, window_height);
+    }
+    let (width, height) = if remote_width * window_height <= remote_height * window_width {
+        (remote_width * window_height / remote_height, window_height)
+    } else {
+        (window_width, remote_height * window_width / remote_width)
+    };
+    let width = width.clamp(1, window_width);
+    let height = height.clamp(1, window_height);
+    (
+        (window_width - width) / 2,
+        (window_height - height) / 2,
+        width,
+        height,
+    )
+}
+
+/// Ctrl+Alt+数字 → 显示器序号（从 0 起）。
+fn display_hotkey(key: minifb::Key) -> Option<u8> {
+    use minifb::Key;
+    match key {
+        Key::Key1 => Some(0),
+        Key::Key2 => Some(1),
+        Key::Key3 => Some(2),
+        Key::Key4 => Some(3),
+        Key::Key5 => Some(4),
+        Key::Key6 => Some(5),
+        Key::Key7 => Some(6),
+        Key::Key8 => Some(7),
+        Key::Key9 => Some(8),
+        _ => None,
+    }
+}
+
+/// 把远端 RGB 画面缩放进窗口缓冲区的显示区域，其余填黑。
 fn blit(
     rgb: &[u8],
     width: usize,
@@ -562,11 +696,21 @@ fn blit(
     if width == 0 || height == 0 {
         return;
     }
-    if width == window_width && height == window_height {
-        for (index, pixel) in rgb.chunks_exact(3).enumerate() {
-            if index < buffer.len() {
-                buffer[index] =
-                    ((pixel[0] as u32) << 16) | ((pixel[1] as u32) << 8) | pixel[2] as u32;
+    let (view_x, view_y, view_w, view_h) = viewport(window_width, window_height, width, height);
+    if view_w != window_width || view_h != window_height {
+        buffer.fill(0);
+    }
+    if view_w == width && view_h == height {
+        for y in 0..height {
+            let target = (view_y + y) * window_width + view_x;
+            let source = y * width * 3;
+            for x in 0..width {
+                let index = source + x * 3;
+                if index + 2 < rgb.len() && target + x < buffer.len() {
+                    buffer[target + x] = ((rgb[index] as u32) << 16)
+                        | ((rgb[index + 1] as u32) << 8)
+                        | rgb[index + 2] as u32;
+                }
             }
         }
         return;
@@ -582,10 +726,10 @@ fn blit(
             })
             .collect()
     };
-    let columns = ranges(window_width, width);
-    let rows = ranges(window_height, height);
+    let columns = ranges(view_w, width);
+    let rows = ranges(view_h, height);
     for (y, (row_start, row_end)) in rows.iter().enumerate() {
-        let target_row = y * window_width;
+        let target_row = (view_y + y) * window_width + view_x;
         for (x, (col_start, col_end)) in columns.iter().enumerate() {
             let (mut r, mut g, mut b, mut count) = (0u32, 0u32, 0u32, 0u32);
             for source_y in *row_start..*row_end {
@@ -600,8 +744,10 @@ fn blit(
                     }
                 }
             }
-            if count > 0 {
-                buffer[target_row + x] = ((r / count) << 16) | ((g / count) << 8) | (b / count);
+            if let Some(slot) = buffer.get_mut(target_row + x) {
+                if count > 0 {
+                    *slot = ((r / count) << 16) | ((g / count) << 8) | (b / count);
+                }
             }
         }
     }
@@ -785,5 +931,74 @@ fn scan_code_for(key: minifb::Key) -> Option<ScanCode> {
         Key::NumPadEnter => extended(0x1C),
 
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewport_same_aspect_fills_window() {
+        assert_eq!(viewport(1600, 900, 1920, 1080), (0, 0, 1600, 900));
+    }
+
+    #[test]
+    fn viewport_narrower_remote_gets_side_bars() {
+        // 5:4 的远端放进 16:9 的窗口：高度占满，左右留黑边并居中
+        let (x, y, w, h) = viewport(1751, 985, 1280, 1024);
+        assert_eq!((y, h), (0, 985));
+        assert_eq!(w, 1280 * 985 / 1024);
+        assert_eq!(x, (1751 - w) / 2);
+    }
+
+    #[test]
+    fn viewport_wider_remote_gets_top_bars() {
+        // 21:9 的远端放进 16:9 的窗口：宽度占满，上下留黑边
+        let (x, y, w, h) = viewport(1600, 900, 2560, 1080);
+        assert_eq!((x, w), (0, 1600));
+        assert_eq!(h, 1080 * 1600 / 2560);
+        assert_eq!(y, (900 - h) / 2);
+    }
+
+    #[test]
+    fn viewport_handles_zero_remote_size() {
+        assert_eq!(viewport(800, 600, 0, 0), (0, 0, 800, 600));
+    }
+
+    #[test]
+    fn blit_fills_bars_with_black_and_keeps_picture() {
+        // 2x2 全白远端放进 4x2 窗口：左右各 1 列黑边
+        let rgb = vec![255u8; 2 * 2 * 3];
+        let mut buffer = vec![0x00ABCDEFu32; 4 * 2];
+        blit(&rgb, 2, 2, &mut buffer, 4, 2);
+        assert_eq!(
+            buffer,
+            vec![0, 0xFFFFFF, 0xFFFFFF, 0, 0, 0xFFFFFF, 0xFFFFFF, 0]
+        );
+    }
+
+    #[test]
+    fn blit_downscale_averages_pixels() {
+        // 2x1 的 黑 + 白 缩成 1x1，应得到中灰
+        let rgb = vec![0, 0, 0, 255, 255, 255];
+        let mut buffer = vec![0u32; 1];
+        blit(&rgb, 2, 1, &mut buffer, 1, 1);
+        let gray = buffer[0] & 0xFF;
+        assert!((126..=128).contains(&gray), "灰度 {gray}");
+    }
+
+    #[test]
+    fn display_hotkeys_map_digits_to_indices() {
+        assert_eq!(display_hotkey(minifb::Key::Key1), Some(0));
+        assert_eq!(display_hotkey(minifb::Key::Key9), Some(8));
+        assert_eq!(display_hotkey(minifb::Key::A), None);
+    }
+
+    #[test]
+    fn fit_window_keeps_aspect_ratio() {
+        let (w, h) = fit_window(1920, 1080);
+        // 允许整数除法的 1 像素误差
+        assert!((w * 1080).abs_diff(h * 1920) <= 1920, "{w}x{h}");
     }
 }

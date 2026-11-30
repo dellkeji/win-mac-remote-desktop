@@ -188,6 +188,14 @@ final class Encoder {
         VTCompressionSessionPrepareToEncodeFrames(session)
     }
 
+    /// 切换显示器（分辨率可能不同）前释放旧会话。
+    func shutdown() {
+        guard let session else { return }
+        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        VTCompressionSessionInvalidate(session)
+        self.session = nil
+    }
+
     func setBitrate(kbps: Int) {
         guard let session else { return }
         let result = VTSessionSetProperty(
@@ -306,11 +314,16 @@ private func postKey(code: UInt16, pressed: Bool) {
         .post(tap: .cghidEventTap)
 }
 
+/// 当前被采集显示器在全局坐标（点）里的左上角。客户端发来的坐标相对于被采集的那块屏，
+/// 注入时要加上它，副屏才会落到正确位置。
+private var displayOrigin = CGPoint.zero
+
 private func postMouseMove(x: Double, y: Double) {
     let source = CGEventSource(stateID: .hidSystemState)
     CGEvent(
         mouseEventSource: source, mouseType: .mouseMoved,
-        mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left
+        mouseCursorPosition: CGPoint(x: x + displayOrigin.x, y: y + displayOrigin.y),
+        mouseButton: .left
     )?.post(tap: .cghidEventTap)
 }
 
@@ -336,23 +349,56 @@ private func postWheel(dx: Int32, dy: Int32) {
 
 final class App: NSObject, SCStreamOutput {
     private var stream: SCStream?
-    private let encoder: Encoder
+    private var encoder: Encoder?
+    private var currentDisplayID: CGDirectDisplayID = 0
+    private var bitrate: Int
+    private let fps: Int
     private var running = true
+    /// 显示器切换串行执行，避免两次切换交叠。
+    private var switchTask: Task<Void, Never>?
     var lastPasteboardChangeCount = 0
     var lastSentClipboard = ""
 
-    init(encoder: Encoder) {
-        self.encoder = encoder
+    init(bitrate: Int, fps: Int) {
+        self.bitrate = bitrate
+        self.fps = fps
     }
 
-    func start() async throws {
+    /// 主屏排第一，其余按 displayID 升序，保证序号稳定。
+    private func sortedDisplays() async throws -> [SCDisplay] {
         let content = try await SCShareableContent.excludingDesktopWindows(
             false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first else {
+        let main = CGMainDisplayID()
+        let sorted = content.displays.sorted { a, b in
+            if (a.displayID == main) != (b.displayID == main) { return a.displayID == main }
+            return a.displayID < b.displayID
+        }
+        let description = sorted.enumerated().map { index, display in
+            "#\(index) id=\(display.displayID) \(display.width)x\(display.height)"
+                + (display.displayID == main ? "(主)" : "")
+        }.joined(separator: "，")
+        log("[display] SCK 显示器列表：\(description)")
+        return sorted
+    }
+
+    func start(displayIndex: Int = 0) async throws {
+        let displays = try await sortedDisplays()
+        guard !displays.isEmpty else {
             log("没有可用显示器")
             return
         }
-        log("采集显示器 \(display.displayID) \(display.width)x\(display.height)")
+        guard displayIndex >= 0, displayIndex < displays.count else {
+            log("显示器序号 \(displayIndex) 超出范围（共 \(displays.count) 块）")
+            return
+        }
+        let display = displays[displayIndex]
+        log(
+            "采集显示器 #\(displayIndex)/\(displays.count) id=\(display.displayID) "
+                + "\(display.width)x\(display.height)")
+        // 编码器尺寸跟着显示器走，不同显示器分辨率可以不同
+        encoder = Encoder(width: display.width, height: display.height, bitrate: bitrate, fps: fps)
+        currentDisplayID = display.displayID
+        displayOrigin = CGDisplayBounds(display.displayID).origin
 
         let configuration = SCStreamConfiguration()
         configuration.width = display.width
@@ -394,7 +440,37 @@ final class App: NSObject, SCStreamOutput {
             status == SCFrameStatus.complete.rawValue
         else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        encoder.encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        encoder?.encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+    }
+
+    /// 切换到第 index 块显示器：停掉旧采集、重建编码器、再启动新采集。
+    func switchDisplay(_ index: Int) {
+        let previous = switchTask
+        switchTask = Task {
+            await previous?.value
+            do {
+                let displays = try await sortedDisplays()
+                guard index >= 0, index < displays.count else {
+                    log("显示器序号 \(index) 超出范围（共 \(displays.count) 块）")
+                    return
+                }
+                if displays[index].displayID == currentDisplayID {
+                    encoder?.requestKeyframe()
+                    captureOnce()
+                    return
+                }
+                if let stream {
+                    try? await stream.stopCapture()
+                }
+                stream = nil
+                encoder?.shutdown()
+                try await start(displayIndex: index)
+                encoder?.requestKeyframe()
+                captureOnce()
+            } catch {
+                log("切换显示器失败：\(error)")
+            }
+        }
     }
 
     private var audioFrameId: UInt64 = 0
@@ -413,9 +489,9 @@ final class App: NSObject, SCStreamOutput {
     func captureOnce() {
         Task {
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(
-                    false, onScreenWindowsOnly: true)
-                guard let display = content.displays.first else { return }
+                let displays = try await sortedDisplays()
+                guard let display = displays.first(where: { $0.displayID == currentDisplayID })
+                else { return }
                 let filter = SCContentFilter(display: display, excludingWindows: [])
                 let config = SCStreamConfiguration()
                 config.width = display.width
@@ -426,8 +502,8 @@ final class App: NSObject, SCStreamOutput {
                     contentFilter: filter, configuration: config)
                 if let pixelBuffer = CMSampleBufferGetImageBuffer(sample) {
                     log("单帧抓取完成，提交编码")
-                    encoder.requestKeyframe()  // 补的这帧必须是关键帧，否则解码端接不上
-                    encoder.encode(
+                    encoder?.requestKeyframe()  // 补的这帧必须是关键帧，否则解码端接不上
+                    encoder?.encode(
                         pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()))
                 } else {
                     log("单帧抓取没有拿到像素缓冲")
@@ -497,9 +573,13 @@ final class App: NSObject, SCStreamOutput {
             lastSentClipboard = text
         case "bitrate":
             guard parts.count >= 2, let kbps = Int(parts[1]) else { return }
-            encoder.setBitrate(kbps: kbps)
+            bitrate = kbps * 1000
+            encoder?.setBitrate(kbps: kbps)
+        case "display":
+            guard parts.count >= 2, let index = Int(parts[1]) else { return }
+            switchDisplay(index)
         case "keyframe":
-            encoder.requestKeyframe()
+            encoder?.requestKeyframe()
             captureOnce()
         case "quit":
             running = false
@@ -515,8 +595,7 @@ struct Helper {
     static func main() {
         let fps = 30
         let bitrate = 12_000_000
-        let encoder = Encoder(width: 1920, height: 1080, bitrate: bitrate, fps: fps)
-        let app = App(encoder: encoder)
+        let app = App(bitrate: bitrate, fps: fps)
 
         // stdin 读命令
         DispatchQueue.global(qos: .userInitiated).async {

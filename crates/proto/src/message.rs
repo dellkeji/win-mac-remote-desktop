@@ -240,6 +240,8 @@ pub enum Message {
     Input(InputEvent),
     SetQuality(QualitySettings),
     RequestKeyframe,
+    /// 切换被采集的显示器（序号从 0 起，主屏为 0）。
+    SelectDisplay(u8),
     Status(StatusReport),
     Clipboard(ClipboardData),
     Stats(SessionStats),
@@ -255,6 +257,7 @@ const TAG_STATUS: u8 = 6;
 const TAG_CLIPBOARD: u8 = 7;
 const TAG_STATS: u8 = 8;
 const TAG_GOODBYE: u8 = 9;
+const TAG_SELECT_DISPLAY: u8 = 10;
 
 const INPUT_KEY: u8 = 1;
 const INPUT_MOUSE_MOVE: u8 = 2;
@@ -321,6 +324,10 @@ impl Message {
                 w.put_u32(quality.max_bitrate_kbps);
             }
             Self::RequestKeyframe => w.put_u8(TAG_REQUEST_KEYFRAME),
+            Self::SelectDisplay(index) => {
+                w.put_u8(TAG_SELECT_DISPLAY);
+                w.put_u8(*index);
+            }
             Self::Status(status) => {
                 w.put_u8(TAG_STATUS);
                 w.put_u8(status.to_wire());
@@ -409,6 +416,7 @@ impl Message {
                 max_bitrate_kbps: r.get_u32()?,
             }),
             TAG_REQUEST_KEYFRAME => Self::RequestKeyframe,
+            TAG_SELECT_DISPLAY => Self::SelectDisplay(r.get_u8()?),
             TAG_STATUS => Self::Status(
                 StatusReport::from_wire(r.get_u8()?)
                     .ok_or(DecodeError::BadEnum("StatusReport", 0))?,
@@ -455,6 +463,13 @@ mod tests {
             request_height: 1440,
             client_name: "win-client".to_owned(),
         }));
+    }
+
+    #[test]
+    fn select_display_roundtrip() {
+        for index in [0u8, 1, 7, 255] {
+            roundtrip(Message::SelectDisplay(index));
+        }
     }
 
     #[test]

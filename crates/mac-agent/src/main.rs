@@ -340,6 +340,10 @@ async fn handle_session(
                             let _ = helper.commands.send(format!("clip {encoded}"));
                         }
                     }
+                    Message::SelectDisplay(index) => {
+                        eprintln!("切换显示器：{index}");
+                        let _ = helper.commands.send(format!("display {index}"));
+                    }
                     Message::SetQuality(quality) => {
                         eprintln!("码率设置：{} kbps", quality.max_bitrate_kbps);
                         let _ = helper

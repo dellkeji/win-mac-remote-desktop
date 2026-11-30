@@ -20,8 +20,25 @@ private func listDisplays(_ title: String) {
 @main
 struct VirtualDisplayProbe {
     static func main() async {
-        let width = 2560
-        let height = 1440
+        // 用法：vd-probe [--size 宽x高] [--hold 秒数]
+        // --hold 让虚拟屏常驻，便于联调多显示器；不带参数时保持原来的 3 秒探测行为。
+        var width = 2560
+        var height = 1440
+        var hold = 0
+        var arguments = CommandLine.arguments.dropFirst().makeIterator()
+        while let argument = arguments.next() {
+            switch argument {
+            case "--size":
+                if let value = arguments.next() {
+                    let parts = value.split(separator: "x").compactMap { Int($0) }
+                    if parts.count == 2 { (width, height) = (parts[0], parts[1]) }
+                }
+            case "--hold":
+                if let value = arguments.next(), let seconds = Int(value) { hold = seconds }
+            default:
+                break
+            }
+        }
 
         listDisplays("创建前")
 
@@ -59,7 +76,7 @@ struct VirtualDisplayProbe {
             print("SCK 列出失败：\(error)")
         }
 
-        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        try? await Task.sleep(nanoseconds: UInt64(max(hold, 3)) * 1_000_000_000)
         print("销毁")
         VDDestroyDisplay()
         try? await Task.sleep(nanoseconds: 2_000_000_000)
