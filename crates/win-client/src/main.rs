@@ -20,6 +20,11 @@ use transport::{Fingerprint, Identity};
 
 const DEFAULT_WINDOW_WIDTH: usize = 1440;
 const DEFAULT_WINDOW_HEIGHT: usize = 810;
+/// 窗口左上角离工作区边缘的距离。
+const WINDOW_MARGIN: isize = 8;
+/// 标题栏与边框占用的像素（100% 缩放下的典型值）。
+const FRAME_EXTRA_WIDTH: usize = 16;
+const FRAME_EXTRA_HEIGHT: usize = 39;
 
 struct Options {
     addr: SocketAddr,
@@ -326,8 +331,8 @@ fn main() -> Result<()> {
         .context("等待握手超时")?;
     println!("远端画面：{screen_width}x{screen_height}");
 
-    let window_width = (screen_width as usize).min(DEFAULT_WINDOW_WIDTH).max(320);
-    let window_height = (screen_height as usize).min(DEFAULT_WINDOW_HEIGHT).max(240);
+    // 窗口尽量大：占满工作区（去掉任务栏、标题栏和边框），保持远端宽高比，缩放比越接近 1 文字越清晰
+    let (window_width, window_height) = fit_window(screen_width as usize, screen_height as usize);
 
     let mut window = minifb::Window::new(
         "win-mac-remote",
@@ -344,7 +349,7 @@ fn main() -> Result<()> {
     // 远端光标已经画在视频里，隐藏本地光标避免双光标
     window.set_cursor_visibility(false);
     // 默认位置可能落到屏幕外，显式放到左上角
-    window.set_position(40, 40);
+    window.set_position(WINDOW_MARGIN, WINDOW_MARGIN);
     let (key_tx, key_rx) = std::sync::mpsc::channel::<(minifb::Key, bool)>();
     window.set_input_callback(Box::new(KeySink(key_tx)));
 
@@ -508,7 +513,7 @@ fn main() -> Result<()> {
         // 启动后两秒内持续纠正位置：Windows 有时会在显示后重新摆放窗口
         // 同时短暂置顶，让窗口出现在其它应用前面；之后恢复普通层级，不会一直压着别的窗口
         if started.elapsed() < Duration::from_secs(2) {
-            window.set_position(40, 40);
+            window.set_position(WINDOW_MARGIN, WINDOW_MARGIN);
             if !topmost_set {
                 window.topmost(true);
                 topmost_set = true;
@@ -545,7 +550,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// 把远端 RGB 画面缩放到窗口缓冲区（最近邻，够用且便宜）。
+/// 把远端 RGB 画面缩放到窗口缓冲区。
 fn blit(
     rgb: &[u8],
     width: usize,
@@ -566,24 +571,105 @@ fn blit(
         }
         return;
     }
-    // 每列对应的源像素偏移预先算好，避免逐像素除法
-    let mut columns = Vec::with_capacity(window_width);
-    for x in 0..window_width {
-        columns.push((x * width / window_width) * 3);
-    }
-    for y in 0..window_height {
-        let source_row = (y * height / window_height) * width;
+    // 面积平均：每个目标像素取它覆盖的所有源像素的平均值。
+    // 比最近邻保留更多笔画，小字号文字明显更清楚。范围预先算好，避免逐像素除法。
+    let ranges = |count: usize, source: usize| -> Vec<(usize, usize)> {
+        (0..count)
+            .map(|index| {
+                let start = index * source / count;
+                let end = (((index + 1) * source).div_ceil(count)).clamp(start + 1, source);
+                (start, end)
+            })
+            .collect()
+    };
+    let columns = ranges(window_width, width);
+    let rows = ranges(window_height, height);
+    for (y, (row_start, row_end)) in rows.iter().enumerate() {
         let target_row = y * window_width;
-        for (x, column) in columns.iter().enumerate() {
-            let index = source_row * 3 + column;
-            if index + 2 < rgb.len() {
-                let r = rgb[index] as u32;
-                let g = rgb[index + 1] as u32;
-                let b = rgb[index + 2] as u32;
-                buffer[target_row + x] = (r << 16) | (g << 8) | b;
+        for (x, (col_start, col_end)) in columns.iter().enumerate() {
+            let (mut r, mut g, mut b, mut count) = (0u32, 0u32, 0u32, 0u32);
+            for source_y in *row_start..*row_end {
+                let base = source_y * width;
+                for source_x in *col_start..*col_end {
+                    let index = (base + source_x) * 3;
+                    if index + 2 < rgb.len() {
+                        r += rgb[index] as u32;
+                        g += rgb[index + 1] as u32;
+                        b += rgb[index + 2] as u32;
+                        count += 1;
+                    }
+                }
+            }
+            if count > 0 {
+                buffer[target_row + x] = ((r / count) << 16) | ((g / count) << 8) | (b / count);
             }
         }
     }
+}
+
+/// 取工作区（排除任务栏）大小，算出能放下的最大窗口客户区，保持远端宽高比。
+fn fit_window(remote_width: usize, remote_height: usize) -> (usize, usize) {
+    let (available_width, available_height) = work_area_size()
+        .map(|(w, h)| {
+            (
+                w.saturating_sub(FRAME_EXTRA_WIDTH + 2 * WINDOW_MARGIN as usize),
+                h.saturating_sub(FRAME_EXTRA_HEIGHT + 2 * WINDOW_MARGIN as usize),
+            )
+        })
+        .unwrap_or((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
+    // 不放大超过远端原始尺寸
+    let limit_width = available_width.min(remote_width);
+    let limit_height = available_height.min(remote_height);
+    // 按宽高比取较小的那一边
+    let by_width = (
+        limit_width,
+        limit_width * remote_height / remote_width.max(1),
+    );
+    let by_height = (
+        limit_height * remote_width / remote_height.max(1),
+        limit_height,
+    );
+    let (w, h) = if by_width.1 <= limit_height {
+        by_width
+    } else {
+        by_height
+    };
+    (w.max(320), h.max(240))
+}
+
+#[cfg(windows)]
+fn work_area_size() -> Option<(usize, usize)> {
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, data: *mut Rect, winini: u32) -> i32;
+    }
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rect, 0) };
+    if ok == 0 || rect.right <= rect.left || rect.bottom <= rect.top {
+        return None;
+    }
+    Some((
+        (rect.right - rect.left) as usize,
+        (rect.bottom - rect.top) as usize,
+    ))
+}
+
+#[cfg(not(windows))]
+fn work_area_size() -> Option<(usize, usize)> {
+    None
 }
 
 /// minifb 按键 → Windows 扫描码。只覆盖常用键，其余忽略。
