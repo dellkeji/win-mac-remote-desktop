@@ -258,6 +258,14 @@ async fn handle_session(
     let (connection, mut control) = session.split();
     let mut frames = helper.frames.clone();
 
+    // 屏幕静止时 ScreenCaptureKit 不出帧，新连接会一直黑屏；先补发缓存里的最后一帧
+    let cached = frames.borrow().clone();
+    if let Some(data) = cached {
+        if let Ok((header, payload)) = FrameHeader::decode(&data) {
+            let _ = transport::send_frame(&connection, &header, payload).await;
+        }
+    }
+
     loop {
         tokio::select! {
             changed = frames.changed() => {

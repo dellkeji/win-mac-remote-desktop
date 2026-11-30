@@ -99,12 +99,9 @@ final class Encoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(
             session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        // 每帧都是关键帧：先保证解码端不依赖参考链，链路跑通后再改回长 GOP
         VTSessionSetProperty(
-            session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 1))
-        VTSessionSetProperty(
-            session, key: kVTCompressionPropertyKey_AllowTemporalCompression,
-            value: kCFBooleanFalse)
+            session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
+            value: NSNumber(value: fps * 2))
         VTSessionSetProperty(
             session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(
@@ -157,9 +154,10 @@ final class Encoder {
             keyframe = !notSync
         }
 
-        // SPS/PPS 在格式描述里，不在码流里。关键帧前补发一次，否则解码器起不来。
+        // SPS/PPS 在格式描述里，不在码流里。每帧都补一遍：
+        // openh264 在只有关键帧带参数集时会在后续 P 帧报 dsNoParamSets。
         var parameterSets = Data()
-        if keyframe, let format = CMSampleBufferGetFormatDescription(sampleBuffer) {
+        if let format = CMSampleBufferGetFormatDescription(sampleBuffer) {
             for set in h264ParameterSets(from: format) {
                 var setLength = UInt32(set.count).bigEndian
                 parameterSets.append(Data(bytes: &setLength, count: 4))
@@ -330,7 +328,7 @@ final class App: NSObject, SCStreamOutput {
 struct Helper {
     static func main() {
         let fps = 30
-        let bitrate = 25_000_000
+        let bitrate = 12_000_000
         let encoder = Encoder(width: 1920, height: 1080, bitrate: bitrate, fps: fps)
         let app = App(encoder: encoder)
 

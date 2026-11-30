@@ -120,7 +120,7 @@ fn main() -> Result<()> {
     println!("如果 Mac 端还没授权，请把上面这行指纹写进 authorized_clients");
 
     let (frame_tx, frame_rx) = mpsc::channel::<(proto::FrameHeader, Vec<u8>)>();
-    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
     let (welcome_tx, welcome_rx) = mpsc::channel::<(u16, u16)>();
 
     let addr = options.addr;
@@ -206,8 +206,8 @@ fn main() -> Result<()> {
             }
 
             tokio::spawn(async move {
-                while let Some(event) = input_rx.recv().await {
-                    if control.send_control(&Message::Input(event)).await.is_err() {
+                while let Some(message) = input_rx.recv().await {
+                    if control.send_control(&message).await.is_err() {
                         break;
                     }
                 }
@@ -234,6 +234,7 @@ fn main() -> Result<()> {
         .context("等待握手超时")?;
     println!("远端画面：{screen_width}x{screen_height}");
 
+    // 按屏幕留边，避免窗口比屏幕还大被 Windows 挤到屏幕外
     let window_width = (screen_width as usize).min(DEFAULT_WINDOW_WIDTH).max(320);
     let window_height = (screen_height as usize).min(DEFAULT_WINDOW_HEIGHT).max(240);
 
@@ -250,7 +251,7 @@ fn main() -> Result<()> {
     .context("创建窗口失败")?;
     window.set_target_fps(60);
     // 默认位置可能落到屏幕外，显式放到左上角
-    window.set_position(60, 60);
+    window.set_position(40, 40);
     let (key_tx, key_rx) = std::sync::mpsc::channel::<(minifb::Key, bool)>();
     window.set_input_callback(Box::new(KeySink(key_tx)));
 
@@ -260,6 +261,11 @@ fn main() -> Result<()> {
     let mut previous_mouse = (0i32, 0i32);
     let mut previous_buttons = (false, false);
     let mut decoded_frames = 0u64;
+    let mut received_frames = 0u64;
+    let mut failed_frames = 0u64;
+    let mut decode_us = 0u64;
+    let mut received_bytes = 0u64;
+    let mut last_keyframe_request = Instant::now() - Duration::from_secs(1);
     let mut seen_keyframe = false;
     let mut last_stats = Instant::now();
 
@@ -278,7 +284,12 @@ fn main() -> Result<()> {
                 seen_keyframe = true;
             }
             let annexb = avcc_to_annexb(&payload);
-            match decoder.decode(&annexb) {
+            received_frames += 1;
+            received_bytes += annexb.len() as u64;
+            let decode_start = Instant::now();
+            let result = decoder.decode(&annexb);
+            decode_us += decode_start.elapsed().as_micros() as u64;
+            match result {
                 Ok(Some(yuv)) => {
                     let (width, height) = yuv.dimensions();
                     rgb.resize(width * height * 3, 0);
@@ -296,7 +307,15 @@ fn main() -> Result<()> {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    eprintln!("解码失败：{error}");
+                    failed_frames += 1;
+                    if failed_frames < 5 {
+                        eprintln!("解码失败：{error}");
+                    }
+                    // 丢帧后参考链断了，请求关键帧重新同步
+                    if last_keyframe_request.elapsed() > Duration::from_millis(300) {
+                        last_keyframe_request = Instant::now();
+                        let _ = input_tx.send(Message::RequestKeyframe);
+                    }
                 }
             }
         }
@@ -305,11 +324,11 @@ fn main() -> Result<()> {
         while let Ok((key, pressed)) = key_rx.try_recv() {
             if let Some(scan) = scan_code_for(key) {
                 eprintln!("[input] {key:?} pressed={pressed}");
-                let _ = input_tx.send(InputEvent::Key {
+                let _ = input_tx.send(Message::Input(InputEvent::Key {
                     code: scan.code,
                     extended: scan.extended,
                     pressed,
-                });
+                }));
             }
         }
 
@@ -321,10 +340,10 @@ fn main() -> Result<()> {
             let remote_y = (y * scale_y) as i32;
             if (remote_x, remote_y) != previous_mouse {
                 previous_mouse = (remote_x, remote_y);
-                let _ = input_tx.send(InputEvent::MouseMove {
+                let _ = input_tx.send(Message::Input(InputEvent::MouseMove {
                     x: remote_x,
                     y: remote_y,
-                });
+                }));
             }
         }
 
@@ -334,36 +353,48 @@ fn main() -> Result<()> {
             window.get_mouse_down(minifb::MouseButton::Right),
         );
         if buttons.0 != previous_buttons.0 {
-            let _ = input_tx.send(InputEvent::MouseButton {
+            let _ = input_tx.send(Message::Input(InputEvent::MouseButton {
                 button: MouseButton::Left,
                 pressed: buttons.0,
-            });
+            }));
         }
         if buttons.1 != previous_buttons.1 {
-            let _ = input_tx.send(InputEvent::MouseButton {
+            let _ = input_tx.send(Message::Input(InputEvent::MouseButton {
                 button: MouseButton::Right,
                 pressed: buttons.1,
-            });
+            }));
         }
         previous_buttons = buttons;
 
         // 滚轮
         if let Some((scroll_x, scroll_y)) = window.get_scroll_wheel() {
             if scroll_y.abs() > 0.01 || scroll_x.abs() > 0.01 {
-                let _ = input_tx.send(InputEvent::Wheel {
+                let _ = input_tx.send(Message::Input(InputEvent::Wheel {
                     dx: (scroll_x * 40.0) as i32,
                     dy: (scroll_y * 40.0) as i32,
-                });
+                }));
             }
         }
 
         window.update_with_buffer(&buffer, window_width, window_height)?;
 
         if last_stats.elapsed() > Duration::from_secs(5) {
+            let seconds = last_stats.elapsed().as_secs_f64();
             println!(
-                "已解码 {decoded_frames} 帧，窗口 {}x{}",
-                window_width, window_height
+                "收到 {received_frames} 帧 / 解码 {} / 失败 {}，约 {:.1} fps，{:.1} Mbps，平均解码 {:.1} ms，窗口 {}x{}",
+                decoded_frames,
+                failed_frames,
+                decoded_frames as f64 / seconds,
+                received_bytes as f64 * 8.0 / seconds / 1_000_000.0,
+                decode_us as f64 / 1000.0 / received_frames.max(1) as f64,
+                window_width,
+                window_height
             );
+            received_frames = 0;
+            decoded_frames = 0;
+            failed_frames = 0;
+            decode_us = 0;
+            received_bytes = 0;
             last_stats = Instant::now();
         }
     }
@@ -382,16 +413,30 @@ fn blit(
     if width == 0 || height == 0 {
         return;
     }
+    if width == window_width && height == window_height {
+        for (index, pixel) in rgb.chunks_exact(3).enumerate() {
+            if index < buffer.len() {
+                buffer[index] =
+                    ((pixel[0] as u32) << 16) | ((pixel[1] as u32) << 8) | pixel[2] as u32;
+            }
+        }
+        return;
+    }
+    // 每列对应的源像素偏移预先算好，避免逐像素除法
+    let mut columns = Vec::with_capacity(window_width);
+    for x in 0..window_width {
+        columns.push((x * width / window_width) * 3);
+    }
     for y in 0..window_height {
-        let source_y = y * height / window_height;
-        for x in 0..window_width {
-            let source_x = x * width / window_width;
-            let index = (source_y * width + source_x) * 3;
+        let source_row = (y * height / window_height) * width;
+        let target_row = y * window_width;
+        for (x, column) in columns.iter().enumerate() {
+            let index = source_row * 3 + column;
             if index + 2 < rgb.len() {
                 let r = rgb[index] as u32;
                 let g = rgb[index + 1] as u32;
                 let b = rgb[index + 2] as u32;
-                buffer[y * window_width + x] = (r << 16) | (g << 8) | b;
+                buffer[target_row + x] = (r << 16) | (g << 8) | b;
             }
         }
     }
