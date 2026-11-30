@@ -105,6 +105,42 @@ fn avcc_to_annexb(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// 取消窗口的置顶标志。minifb 的 `topmost(false)` 用的是 HWND_TOP，清不掉 TOPMOST，
+/// 所以直接调 SetWindowPos(HWND_NOTOPMOST)。
+#[cfg(windows)]
+fn release_topmost(handle: *mut std::ffi::c_void) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(
+            hwnd: *mut std::ffi::c_void,
+            insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+    }
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    unsafe {
+        SetWindowPos(
+            handle,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn release_topmost(_handle: *mut std::ffi::c_void) {}
+
 /// 把窗口的按键事件转成通道消息，避免依赖每帧轮询（解码慢时会漏键）。
 struct KeySink(std::sync::mpsc::Sender<(minifb::Key, bool)>);
 
@@ -309,6 +345,8 @@ fn main() -> Result<()> {
     let mut last_clipboard = String::new();
     let mut last_clipboard_poll = Instant::now();
     let started = Instant::now();
+    let mut topmost_set = false;
+    let mut topmost_released = false;
     let mut seen_keyframe = false;
     let mut last_stats = Instant::now();
 
@@ -450,8 +488,16 @@ fn main() -> Result<()> {
         window.update_with_buffer(&buffer, window_width, window_height)?;
         // 有些系统会在首次显示后重新摆放窗口，这里再纠正一次
         // 启动后两秒内持续纠正位置：Windows 有时会在显示后重新摆放窗口
+        // 同时短暂置顶，让窗口出现在其它应用前面；之后恢复普通层级，不会一直压着别的窗口
         if started.elapsed() < Duration::from_secs(2) {
             window.set_position(40, 40);
+            if !topmost_set {
+                window.topmost(true);
+                topmost_set = true;
+            }
+        } else if topmost_set && !topmost_released {
+            release_topmost(window.get_window_handle());
+            topmost_released = true;
         }
 
         if last_stats.elapsed() > Duration::from_secs(5) {
