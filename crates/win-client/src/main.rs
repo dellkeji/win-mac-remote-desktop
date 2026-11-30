@@ -287,6 +287,8 @@ fn main() -> Result<()> {
     )
     .context("创建窗口失败")?;
     window.set_target_fps(60);
+    // 远端光标已经画在视频里，隐藏本地光标避免双光标
+    window.set_cursor_visibility(false);
     // 默认位置可能落到屏幕外，显式放到左上角
     window.set_position(40, 40);
     let (key_tx, key_rx) = std::sync::mpsc::channel::<(minifb::Key, bool)>();
@@ -311,12 +313,13 @@ fn main() -> Result<()> {
     let mut last_stats = Instant::now();
 
     while window.is_open() && !window.is_key_down(minifb::Key::Escape) {
-        let mut latest = None;
+        // 队列里的每一帧都要送进解码器（P 帧依赖前一帧），但只渲染最后一帧
+        let mut pending = Vec::new();
         while let Ok(frame) = frame_rx.try_recv() {
-            latest = Some(frame);
+            pending.push(frame);
         }
-
-        if let Some((header, payload)) = latest {
+        let pending_count = pending.len();
+        for (index, (header, payload)) in pending.into_iter().enumerate() {
             // 关键帧之前的帧解码器起不来，先跳过
             if !seen_keyframe {
                 if !header.keyframe {
@@ -327,24 +330,26 @@ fn main() -> Result<()> {
             let annexb = avcc_to_annexb(&payload);
             received_frames += 1;
             received_bytes += annexb.len() as u64;
+            let is_last = index + 1 == pending_count;
             let decode_start = Instant::now();
             let result = decoder.decode(&annexb);
             decode_us += decode_start.elapsed().as_micros() as u64;
             match result {
                 Ok(Some(yuv)) => {
-                    let (width, height) = yuv.dimensions();
-                    rgb.resize(width * height * 3, 0);
-                    yuv.write_rgb8(&mut rgb);
-                    blit(
-                        &rgb,
-                        width,
-                        height,
-                        &mut buffer,
-                        window_width,
-                        window_height,
-                    );
                     decoded_frames += 1;
-                    let _ = header;
+                    if is_last {
+                        let (width, height) = yuv.dimensions();
+                        rgb.resize(width * height * 3, 0);
+                        yuv.write_rgb8(&mut rgb);
+                        blit(
+                            &rgb,
+                            width,
+                            height,
+                            &mut buffer,
+                            window_width,
+                            window_height,
+                        );
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => {
