@@ -16,8 +16,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use transport::{Fingerprint, Identity};
 
-const DEFAULT_WINDOW_WIDTH: usize = 1600;
-const DEFAULT_WINDOW_HEIGHT: usize = 900;
+const DEFAULT_WINDOW_WIDTH: usize = 1440;
+const DEFAULT_WINDOW_HEIGHT: usize = 810;
 
 struct Options {
     addr: SocketAddr,
@@ -249,6 +249,8 @@ fn main() -> Result<()> {
     )
     .context("创建窗口失败")?;
     window.set_target_fps(60);
+    // 默认位置可能落到屏幕外，显式放到左上角
+    window.set_position(60, 60);
     let (key_tx, key_rx) = std::sync::mpsc::channel::<(minifb::Key, bool)>();
     window.set_input_callback(Box::new(KeySink(key_tx)));
 
