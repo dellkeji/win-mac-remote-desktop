@@ -43,10 +43,16 @@ private func putVarint(_ value: UInt64, into bytes: inout [UInt8]) {
     } while remaining != 0
 }
 
+private enum FrameKind: UInt8 {
+    case video = 0
+    case clipboard = 2
+}
+
 private func writeFrameHeader(
-    frameId: UInt64, ptsUS: UInt64, width: Int, height: Int, keyframe: Bool
+    frameId: UInt64, ptsUS: UInt64, width: Int, height: Int, keyframe: Bool,
+    kind: FrameKind = .video
 ) -> [UInt8] {
-    var header: [UInt8] = [0]  // 0 = 视频帧
+    var header: [UInt8] = [kind.rawValue]
     putVarint(frameId, into: &header)
     putVarint(ptsUS, into: &header)
     putVarint(UInt64(width), into: &header)
@@ -229,11 +235,13 @@ private func postMouseMove(x: Double, y: Double) {
     )?.post(tap: .cghidEventTap)
 }
 
-private func postClick(pressed: Bool) {
+private func postClick(pressed: Bool, right: Bool = false) {
     let source = CGEventSource(stateID: .hidSystemState)
     let location = CGEvent(source: nil)?.location ?? .zero
-    let type: CGEventType = pressed ? .leftMouseDown : .leftMouseUp
-    CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: location, mouseButton: .left)?
+    let button: CGMouseButton = right ? .right : .left
+    let type: CGEventType =
+        right ? (pressed ? .rightMouseDown : .rightMouseUp) : (pressed ? .leftMouseDown : .leftMouseUp)
+    CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: location, mouseButton: button)?
         .post(tap: .cghidEventTap)
 }
 
@@ -251,6 +259,8 @@ final class App: NSObject, SCStreamOutput {
     private var stream: SCStream?
     private let encoder: Encoder
     private var running = true
+    var lastPasteboardChangeCount = 0
+    var lastSentClipboard = ""
 
     init(encoder: Encoder) {
         self.encoder = encoder
@@ -297,6 +307,37 @@ final class App: NSObject, SCStreamOutput {
         encoder.encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
     }
 
+    /// 轮询系统剪贴板，内容变化时通过帧通道发给客户端
+    func startClipboardPolling() {
+        let pasteboard = NSPasteboard.general
+        lastPasteboardChangeCount = pasteboard.changeCount
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            while true {
+                Thread.sleep(forTimeInterval: 0.5)
+                guard let self else { return }
+                let current = NSPasteboard.general
+                let count = current.changeCount
+                if count == self.lastPasteboardChangeCount { continue }
+                self.lastPasteboardChangeCount = count
+                guard let text = current.string(forType: .string),
+                    !text.isEmpty,
+                    text != self.lastSentClipboard,
+                    text.utf8.count < 1_000_000
+                else { continue }
+                self.lastSentClipboard = text
+                log("[clip] 发出剪贴板 \(text.count) 字符")
+                let payload = Data(text.utf8)
+                let header = writeFrameHeader(
+                    frameId: 0, ptsUS: 0, width: 0, height: 0, keyframe: false,
+                    kind: FrameKind.clipboard)
+                var total = UInt32(header.count + payload.count).bigEndian
+                output.write(Data(bytes: &total, count: 4))
+                output.write(Data(header))
+                output.write(payload)
+            }
+        }
+    }
+
     func handleCommand(_ line: String) {
         let parts = line.split(separator: " ").map(String.init)
         guard let command = parts.first else { return }
@@ -310,9 +351,22 @@ final class App: NSObject, SCStreamOutput {
         case "click":
             guard parts.count >= 2 else { return }
             postClick(pressed: parts[1] == "1")
+        case "rclick":
+            guard parts.count >= 2 else { return }
+            postClick(pressed: parts[1] == "1", right: true)
         case "wheel":
             guard parts.count >= 3, let dx = Int32(parts[1]), let dy = Int32(parts[2]) else { return }
             postWheel(dx: dx, dy: dy)
+        case "clip":
+            guard parts.count >= 2, let data = Data(base64Encoded: parts[1]),
+                let text = String(data: data, encoding: .utf8)
+            else { return }
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+            // 记下变更计数，避免把自己刚写入的内容再发回去
+            lastPasteboardChangeCount = pasteboard.changeCount
+            lastSentClipboard = text
         case "keyframe":
             encoder.requestKeyframe()
         case "quit":
@@ -339,6 +393,8 @@ struct Helper {
             }
             exit(0)
         }
+
+        app.startClipboardPolling()
 
         Task {
             do {

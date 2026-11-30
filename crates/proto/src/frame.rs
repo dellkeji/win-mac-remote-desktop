@@ -13,6 +13,8 @@ pub enum FrameKind {
     Video,
     /// 光标图像（仅在形状变化时发送）。
     Cursor,
+    /// 剪贴板文本（Mac → Windows）。复用帧通道，避免额外的进程间管道。
+    Clipboard,
 }
 
 impl FrameKind {
@@ -20,6 +22,7 @@ impl FrameKind {
         match self {
             Self::Video => 0,
             Self::Cursor => 1,
+            Self::Clipboard => 2,
         }
     }
 
@@ -27,6 +30,7 @@ impl FrameKind {
         match value {
             0 => Some(Self::Video),
             1 => Some(Self::Cursor),
+            2 => Some(Self::Clipboard),
             _ => None,
         }
     }

@@ -122,6 +122,7 @@ fn main() -> Result<()> {
     let (frame_tx, frame_rx) = mpsc::channel::<(proto::FrameHeader, Vec<u8>)>();
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
     let (welcome_tx, welcome_rx) = mpsc::channel::<(u16, u16)>();
+    let (clip_tx, clip_rx) = mpsc::channel::<String>();
 
     let addr = options.addr;
     let test_input = options.test_input;
@@ -205,10 +206,28 @@ fn main() -> Result<()> {
                 eprintln!("[test] 已发送测试按键 h e l");
             }
 
+            let (mut control_sender, mut control_receiver) = control.split_channels();
+
             tokio::spawn(async move {
                 while let Some(message) = input_rx.recv().await {
-                    if control.send_control(&message).await.is_err() {
+                    if control_sender.send_control(&message).await.is_err() {
                         break;
+                    }
+                }
+            });
+
+            // 控件的接收任务：目前只处理来自 Mac 的剪贴板
+            let clip_tx_control = clip_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    match control_receiver.recv_control().await {
+                        Ok(Message::Clipboard(clip)) => {
+                            if let Ok(text) = String::from_utf8(clip.data) {
+                                let _ = clip_tx_control.send(text);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
                     }
                 }
             });
@@ -216,6 +235,12 @@ fn main() -> Result<()> {
             loop {
                 match transport::recv_frame(&connection).await {
                     Ok((header, payload)) => {
+                        if header.kind == proto::FrameKind::Clipboard {
+                            if let Ok(text) = String::from_utf8(payload) {
+                                let _ = clip_tx.send(text);
+                            }
+                            continue;
+                        }
                         if frame_tx.send((header, payload)).is_err() {
                             break;
                         }
@@ -266,6 +291,9 @@ fn main() -> Result<()> {
     let mut decode_us = 0u64;
     let mut received_bytes = 0u64;
     let mut last_keyframe_request = Instant::now() - Duration::from_secs(1);
+    let mut clipboard = arboard::Clipboard::new().ok();
+    let mut last_clipboard = String::new();
+    let mut last_clipboard_poll = Instant::now();
     let mut seen_keyframe = false;
     let mut last_stats = Instant::now();
 
@@ -373,6 +401,31 @@ fn main() -> Result<()> {
                     dx: (scroll_x * 40.0) as i32,
                     dy: (scroll_y * 40.0) as i32,
                 }));
+            }
+        }
+
+        // 剪贴板：Mac → Windows
+        while let Ok(text) = clip_rx.try_recv() {
+            if let Some(clipboard) = clipboard.as_mut() {
+                if clipboard.set_text(text.clone()).is_ok() {
+                    last_clipboard = text;
+                }
+            }
+        }
+
+        // 剪贴板：Windows → Mac（每 400ms 轮询一次）
+        if last_clipboard_poll.elapsed() > Duration::from_millis(400) {
+            last_clipboard_poll = Instant::now();
+            if let Some(clipboard) = clipboard.as_mut() {
+                if let Ok(text) = clipboard.get_text() {
+                    if !text.is_empty() && text != last_clipboard && text.len() < 1_000_000 {
+                        last_clipboard = text.clone();
+                        let _ = input_tx.send(Message::Clipboard(proto::ClipboardData {
+                            format: proto::ClipFormat::Utf8,
+                            data: text.into_bytes(),
+                        }));
+                    }
+                }
             }
         }
 

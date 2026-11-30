@@ -101,6 +101,59 @@ pub struct ControlChannel {
     recv: quinn::RecvStream,
 }
 
+/// 控制通道的发送半部。
+pub struct ControlSender {
+    send: quinn::SendStream,
+}
+
+/// 控制通道的接收半部。
+pub struct ControlReceiver {
+    recv: quinn::RecvStream,
+}
+
+impl ControlChannel {
+    /// 拆成收发两半，便于在两个任务里各自独占。
+    pub fn split_channels(self) -> (ControlSender, ControlReceiver) {
+        (
+            ControlSender { send: self.send },
+            ControlReceiver { recv: self.recv },
+        )
+    }
+}
+
+impl ControlSender {
+    pub async fn send_control(&mut self, message: &Message) -> Result<()> {
+        let body = message.encode();
+        let len = u32::try_from(body.len()).context("控制消息过长")?;
+        self.send
+            .write_all(&len.to_be_bytes())
+            .await
+            .context("写控制消息长度失败")?;
+        self.send.write_all(&body).await.context("写控制消息失败")?;
+        Ok(())
+    }
+}
+
+impl ControlReceiver {
+    pub async fn recv_control(&mut self) -> Result<Message> {
+        let mut len_buf = [0u8; 4];
+        self.recv
+            .read_exact(&mut len_buf)
+            .await
+            .context("控制通道已关闭")?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > MAX_MESSAGE_SIZE {
+            bail!("控制消息长度 {len} 超过上限 {MAX_MESSAGE_SIZE}");
+        }
+        let mut body = vec![0u8; len];
+        self.recv
+            .read_exact(&mut body)
+            .await
+            .context("控制消息不完整")?;
+        Ok(Message::decode(&body)?)
+    }
+}
+
 impl ControlChannel {
     pub async fn send_control(&mut self, message: &Message) -> Result<()> {
         let body = message.encode();

@@ -77,6 +77,7 @@ struct Helper {
 struct HelperHandle {
     commands: std_mpsc::Sender<String>,
     frames: watch::Receiver<Option<Arc<Vec<u8>>>>,
+    clips: tokio::sync::broadcast::Sender<String>,
 }
 
 impl Helper {
@@ -102,8 +103,10 @@ impl Helper {
             }
         });
 
-        // 帧通道：只保留最新一帧，慢消费时丢旧帧
+        // 视频帧只保留最新一帧；剪贴板帧走独立广播通道，避免被视频帧覆盖
         let (frame_tx, frame_rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
+        let (clip_tx, _) = tokio::sync::broadcast::channel::<String>(32);
+        let clip_tx_thread = clip_tx.clone();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
@@ -122,7 +125,17 @@ impl Helper {
                     eprintln!("帧数据不完整");
                     break;
                 }
-                let _ = frame_tx.send(Some(Arc::new(buf)));
+                match proto::FrameHeader::decode(&buf) {
+                    Ok((header, payload)) if header.kind == proto::FrameKind::Clipboard => {
+                        if let Ok(text) = String::from_utf8(payload.to_vec()) {
+                            eprintln!("[clip] 收到助手剪贴板 {} 字符", text.chars().count());
+                            let _ = clip_tx_thread.send(text);
+                        }
+                    }
+                    _ => {
+                        let _ = frame_tx.send(Some(Arc::new(buf)));
+                    }
+                }
             }
         });
 
@@ -131,6 +144,7 @@ impl Helper {
             handle: HelperHandle {
                 commands: command_tx,
                 frames: frame_rx,
+                clips: clip_tx,
             },
         })
     }
@@ -172,23 +186,23 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&options.dir)?;
 
     let identity = Identity::load_or_create(&options.dir)?;
-    println!("agent 指纹：{}", identity.fingerprint());
-    println!("配置目录：{}", options.dir.display());
+    eprintln!("agent 指纹：{}", identity.fingerprint());
+    eprintln!("配置目录：{}", options.dir.display());
 
     let allowed = read_authorized_clients(&options.dir)?;
     if allowed.is_empty() {
-        println!(
+        eprintln!(
             "注意：还没有授权任何客户端。把客户端指纹写入 {} 后重启。",
             options.dir.join("authorized_clients").display()
         );
     }
 
     let helper = Helper::spawn(&options.helper)?;
-    println!("采集助手已启动：{}", options.helper.display());
+    eprintln!("采集助手已启动：{}", options.helper.display());
 
     let bind: std::net::SocketAddr = format!("0.0.0.0:{}", options.port).parse()?;
     let endpoint = transport::server_endpoint(&identity, allowed, bind)?;
-    println!("监听 {bind}");
+    eprintln!("监听 {bind}");
 
     loop {
         let session = match transport::accept(&endpoint).await {
@@ -198,7 +212,7 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
-        println!("客户端已连接：{}", session.peer_addr());
+        eprintln!("客户端已连接：{}", session.peer_addr());
         helper.request_keyframe();
         // 每个会话独立任务：旧连接异常断开时不会阻塞新连接
         let handle = helper.handle();
@@ -257,6 +271,7 @@ async fn handle_session(
     eprintln!("[session] 已发 Welcome");
     let (connection, mut control) = session.split();
     let mut frames = helper.frames.clone();
+    let mut clips = helper.clips.subscribe();
 
     // 屏幕静止时 ScreenCaptureKit 不出帧，新连接会一直黑屏；先补发缓存里的最后一帧
     let cached = frames.borrow().clone();
@@ -280,21 +295,40 @@ async fn handle_session(
                     }
                 }
             }
+            clip = clips.recv() => {
+                if let Ok(text) = clip {
+                    eprintln!("[clip] 转发剪贴板给客户端");
+                    let _ = control
+                        .send_control(&Message::Clipboard(proto::ClipboardData {
+                            format: proto::ClipFormat::Utf8,
+                            data: text.into_bytes(),
+                        }))
+                        .await;
+                }
+            }
             message = control.recv_control() => {
                 let message = message?;
                 match message {
                     Message::Input(event) => apply_input(event, preset, &helper),
+                    Message::Clipboard(clip) => {
+                        eprintln!("收到剪贴板：{} 字节", clip.data.len());
+                        if matches!(clip.format, proto::ClipFormat::Utf8) {
+                            use base64::Engine;
+                            let encoded = base64::engine::general_purpose::STANDARD.encode(&clip.data);
+                            let _ = helper.commands.send(format!("clip {encoded}"));
+                        }
+                    }
                     Message::RequestKeyframe => {
                         let _ = helper.commands.send("keyframe".to_owned());
                     }
                     Message::Goodbye => break,
                     Message::Stats(stats) => {
-                        println!(
+                        eprintln!(
                             "客户端统计：{} fps，{} kbps，RTT {}ms",
                             stats.fps, stats.bitrate_kbps, stats.rtt_ms
                         );
                     }
-                    other => println!("忽略消息 {other:?}"),
+                    other => eprintln!("忽略消息 {other:?}"),
                 }
             }
         }
@@ -317,16 +351,22 @@ fn apply_input(event: InputEvent, preset: ModifierPreset, helper: &HelperHandle)
                     let press = if pressed { 1 } else { 0 };
                     let _ = helper.commands.send(format!("vk {mac_code} {press}"));
                 }
-                None => println!("未映射的扫描码 0x{code:02X} extended={extended}"),
+                None => eprintln!("未映射的扫描码 0x{code:02X} extended={extended}"),
             }
         }
         InputEvent::MouseMove { x, y } => {
             let _ = helper.commands.send(format!("move {x} {y}"));
         }
         InputEvent::MouseButton { button, pressed } => {
-            if button == MouseButton::Left {
-                let press = if pressed { 1 } else { 0 };
-                let _ = helper.commands.send(format!("click {press}"));
+            let press = if pressed { 1 } else { 0 };
+            match button {
+                MouseButton::Left => {
+                    let _ = helper.commands.send(format!("click {press}"));
+                }
+                MouseButton::Right => {
+                    let _ = helper.commands.send(format!("rclick {press}"));
+                }
+                _ => {}
             }
         }
         InputEvent::Wheel { dx, dy } => {
