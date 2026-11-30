@@ -39,6 +39,13 @@ static Class classNamed(NSString *name) {
 
 uint32_t VDCreateDisplay(const char *name, int width, int height, bool hiDPI, int refreshRate) {
     gLastError[0] = '\0';
+    if (gDisplay) {
+        return [[gDisplay valueForKey:@"displayID"] unsignedIntValue];
+    }
+    if (!name || width <= 0 || height <= 0 || refreshRate <= 0) {
+        snprintf(gLastError, sizeof(gLastError), "虚拟显示器参数无效");
+        return 0;
+    }
 
     Class descriptorClass = classNamed(@"CGVirtualDisplayDescriptor");
     Class displayClass = classNamed(@"CGVirtualDisplay");
@@ -57,9 +64,14 @@ uint32_t VDCreateDisplay(const char *name, int width, int height, bool hiDPI, in
         [descriptor setValue:@(height) forKey:@"maxPixelsHigh"];
         [descriptor setValue:[NSValue valueWithSize:CGSizeMake(width / 2.0, height / 2.0)]
                       forKey:@"sizeInMillimeters"];
-        // 序列号随进程和尺寸变化：同一台机器上要同时存在多块虚拟屏时，
-        // 相同的 serial/product 会被系统拒绝（initWithDescriptor 返回空）。
-        uint32_t serial = 0x574D5200u + (uint32_t)(width * 31 + height) + (uint32_t)getpid() * 7;
+        // 固定硬件身份，重启时复用显示器配置，避免每次生成新的 ICC 文件。
+        // 名称区分 agent 与探针，尺寸变化则使用不同序列号。
+        uint32_t serial = 2166136261u;
+        for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+            serial = (serial ^ *p) * 16777619u;
+        }
+        serial = (serial ^ (uint32_t)width) * 16777619u;
+        serial = (serial ^ (uint32_t)height) * 16777619u;
         [descriptor setValue:@(serial) forKey:@"serialNum"];
         [descriptor setValue:@(0x574D52u) forKey:@"productID"];
         [descriptor setValue:@(0x1234u) forKey:@"vendorID"];
@@ -96,12 +108,12 @@ uint32_t VDCreateDisplay(const char *name, int width, int height, bool hiDPI, in
             return 0;
         }
 
-        gDisplay = display;
         NSNumber *identifier = [display valueForKey:@"displayID"];
-        if (!identifier) {
+        if (!identifier || identifier.unsignedIntValue == 0) {
             snprintf(gLastError, sizeof(gLastError), "读不到 displayID");
             return 0;
         }
+        gDisplay = display;
         return identifier.unsignedIntValue;
     } @catch (NSException *exception) {
         snprintf(

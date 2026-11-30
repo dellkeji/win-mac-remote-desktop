@@ -58,7 +58,12 @@ Mac 端与 Windows 客户端目前是骨架，功能随 M0 在 Mac 上验证后�
 
 多显示器：客户端按 `Ctrl+Alt+数字` 切换被采集的显示器（主屏为 1），启动时可用 `--display N`（从 0 起）；
 分辨率不同的显示器会自动重建编码/解码器，宽高比不同时居中留黑边，鼠标坐标会扣掉黑边再映射。
-注意：目前一次只看一块屏；Mac 端只有一块物理屏，切换本身只验证了客户端一半（见下）。
+注意：目前一次只看一块屏；目标机器是无物理显示器的 Mac Studio。不同尺寸虚拟屏的解码重建已验证，
+两块同时存在的屏幕之间切换、副屏鼠标偏移仍待实测。
+
+无头支持（2026-11-30 新实现，待部署实测）：助手可创建并常驻一块虚拟显示器，宽高由启动配置指定；
+显示器变化或采集意外停止后重建采集，助手退出后由 LaunchAgent 重启整条服务链。
+使用私有 `CGVirtualDisplay` API，系统升级后的兼容性仍需验证；不会按客户端窗口大小动态改分辨率。
 
 暂未做：光标形状、文件传输、HEVC/4:4:4（当前 H.264 4:2:0）。
 Windows 上做 HEVC 需要 HEVC 解码器：本机 Media Foundation 里数量为 0（要装商店的“HEVC 视频扩展”），
@@ -76,8 +81,8 @@ CODESIGN_IDENTITY=<证书哈希> bash scripts/mac/build-agent.sh
 mkdir -p ~/.config/win-mac-remote
 echo <客户端指纹> >> ~/.config/win-mac-remote/authorized_clients
 
-# 启动（LaunchAgent，监听 40443）
-PORT=40443 bash scripts/mac/start-agent.sh
+# 无头 Mac Studio：固定虚拟屏，登录后自启、崩溃后恢复
+bash scripts/mac/start-agent.sh --port 40443 --virtual-display always --width 1920 --height 1080
 tail -f ~/Library/Logs/remote-agent/agent.log   # 看指纹与连接日志
 
 # 停止
@@ -85,6 +90,18 @@ bash scripts/mac/start-agent.sh --stop
 ```
 
 首次需要人工在"系统设置 → 隐私与安全性"里授予**屏幕与系统音频录制**和**辅助功能**（可用系统自带屏幕共享远程操作）。
+
+虚拟屏模式：`always` 创建并保持虚拟屏（无头机推荐）；`auto` 是默认值，仅在 SCK 没有可用屏时创建；
+`off` 禁止创建，适合有物理屏的办公机。无头 Mac 可能仍有系统兜底屏，所以不要依赖 `auto` 判断是否插屏。
+宽高是虚拟屏尺寸，必须是 320–8192 的偶数；也可通过 `PORT`、`WIDTH`、`HEIGHT`、`VIRTUAL_DISPLAY`
+环境变量配置，命令行优先。改分辨率需重新运行启动脚本，不能通过客户端窗口自动调整。
+
+这是**登录后自启**，不是登录前可用：必须已有图形会话，不能处理 FileVault 解锁或系统锁屏 UI。
+不要仅为测试修改机器的登录/锁屏安全策略，可保留系统屏幕共享作为应急通道。
+
+本次部署停在签名：新包编译完成，但 SSH 下签名失败，现有服务未重启。
+请在 Mac 图形终端完成 `build-agent.sh` 的固定身份签名后再运行 `start-agent.sh`；
+签名完成前不要重启服务或机器，避免原进程退出后加载未完成签名的新包。
 
 ### 2. Windows 端
 

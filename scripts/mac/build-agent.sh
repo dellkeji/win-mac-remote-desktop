@@ -8,15 +8,24 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 IDENTITY="${CODESIGN_IDENTITY:-WinMacRemote Self-Signed}"
 APP="$ROOT/dist/WinMacRemoteAgent.app"
+BUILD="$ROOT/dist/build"
 BUNDLE_ID="com.winmacremote.probe"   # 与探针共用，复用已授予的录屏/辅助功能
 
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$BUILD"
+
+echo "==> 编译 Objective-C 虚拟显示器封装"
+clang -c -fobjc-arc -fmodules -O2 \
+  "$ROOT/spikes/virtual-display/VirtualDisplay.m" \
+  -o "$BUILD/VirtualDisplay.o"
 
 echo "==> 编译采集编码助手"
-swiftc -O -parse-as-library "$ROOT/spikes/mac-helper/RemoteAgentHelper.swift" \
+swiftc -O -parse-as-library \
+  -import-objc-header "$ROOT/spikes/virtual-display/VirtualDisplay.h" \
+  "$ROOT/spikes/mac-helper/RemoteAgentHelper.swift" \
+  "$BUILD/VirtualDisplay.o" \
   -o "$APP/Contents/MacOS/remote-agent-helper" \
   -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox \
-  -framework CoreMedia -framework CoreVideo
+  -framework CoreMedia -framework CoreVideo -framework CoreGraphics
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

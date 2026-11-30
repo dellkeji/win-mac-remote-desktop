@@ -141,6 +141,7 @@ final class Encoder {
     private var frameId: UInt64 = 0
     private var forceKeyframe = false
     private let lock = NSLock()
+    var isReady: Bool { session != nil }
 
     init(width: Int, height: Int, bitrate: Int, fps: Int) {
         self.width = width
@@ -347,24 +348,80 @@ private func postWheel(dx: Int32, dy: Int32) {
 
 // MARK: - 主流程
 
-final class App: NSObject, SCStreamOutput {
+private struct DisplayOptions {
+    var mode = "auto"
+    var width = 1920
+    var height = 1080
+
+    static func parse() -> DisplayOptions {
+        var options = DisplayOptions()
+        var arguments = CommandLine.arguments.dropFirst().makeIterator()
+        while let argument = arguments.next() {
+            guard let value = arguments.next() else {
+                log("\(argument) 缺少参数")
+                exit(1)
+            }
+            switch argument {
+            case "--virtual-display": options.mode = value
+            case "--width": options.width = Int(value) ?? 0
+            case "--height": options.height = Int(value) ?? 0
+            default:
+                log("未知参数：\(argument)")
+                exit(1)
+            }
+        }
+        guard ["auto", "always", "off"].contains(options.mode),
+            (320...8192).contains(options.width), (320...8192).contains(options.height),
+            options.width % 2 == 0, options.height % 2 == 0
+        else {
+            log("虚拟屏模式必须是 auto/always/off，宽高必须是 320...8192 的偶数")
+            exit(1)
+        }
+        return options
+    }
+}
+
+final class App: NSObject, SCStreamOutput, SCStreamDelegate {
+    // 采集回调、命令、编码器生命周期统一在主队列；异步重建另用 task 链串行化。
     private var stream: SCStream?
     private var encoder: Encoder?
     private var currentDisplayID: CGDirectDisplayID = 0
+    private var currentSize = CGSize.zero
+    private var displayScale = CGPoint(x: 1, y: 1)
+    private var ownedDisplayID: CGDirectDisplayID = 0
+    private var missingVirtualChecks = 0
+    private let displayOptions: DisplayOptions
+    private var displayDescription = ""
     private var bitrate: Int
     private let fps: Int
-    private var running = true
-    /// 显示器切换串行执行，避免两次切换交叠。
     private var switchTask: Task<Void, Never>?
+    private var displayTimer: DispatchSourceTimer?
+    private var reconcileQueued = false
+    private var captureFailed = false
     var lastPasteboardChangeCount = 0
     var lastSentClipboard = ""
 
-    init(bitrate: Int, fps: Int) {
+    fileprivate init(bitrate: Int, fps: Int, displayOptions: DisplayOptions) {
         self.bitrate = bitrate
         self.fps = fps
+        self.displayOptions = displayOptions
     }
 
-    /// 主屏排第一，其余按 displayID 升序，保证序号稳定。
+    private func createVirtualDisplay() throws {
+        guard ownedDisplayID == 0 else { return }
+        let id = VDCreateDisplay(
+            "WinMacRemote", Int32(displayOptions.width), Int32(displayOptions.height), false,
+            Int32(fps))
+        guard id != 0 else {
+            throw NSError(domain: "VirtualDisplay", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: String(cString: VDLastError())])
+        }
+        ownedDisplayID = id
+        log("[virtual] 已创建并持有 id=\(id) \(displayOptions.width)x\(displayOptions.height)")
+    }
+
+    /// 主屏排第一，其余按 displayID 升序。仅列表变化时记日志。
+    @MainActor
     private func sortedDisplays() async throws -> [SCDisplay] {
         let content = try await SCShareableContent.excludingDesktopWindows(
             false, onScreenWindowsOnly: true)
@@ -377,33 +434,48 @@ final class App: NSObject, SCStreamOutput {
             "#\(index) id=\(display.displayID) \(display.width)x\(display.height)"
                 + (display.displayID == main ? "(主)" : "")
         }.joined(separator: "，")
-        log("[display] SCK 显示器列表：\(description)")
+        if description != displayDescription {
+            displayDescription = description
+            log("[display] SCK 显示器列表：\(description)")
+        }
         return sorted
     }
 
-    func start(displayIndex: Int = 0) async throws {
-        let displays = try await sortedDisplays()
-        guard !displays.isEmpty else {
-            log("没有可用显示器")
-            return
-        }
-        guard displayIndex >= 0, displayIndex < displays.count else {
-            log("显示器序号 \(displayIndex) 超出范围（共 \(displays.count) 块）")
-            return
-        }
-        let display = displays[displayIndex]
-        log(
-            "采集显示器 #\(displayIndex)/\(displays.count) id=\(display.displayID) "
-                + "\(display.width)x\(display.height)")
-        // 编码器尺寸跟着显示器走，不同显示器分辨率可以不同
+    func begin() {
+        enqueueCapture()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.setEventHandler { [weak self] in self?.enqueueCapture() }
+        displayTimer = timer
+        timer.resume()
+    }
+
+    @MainActor
+    private func stopCapture() async {
+        let oldStream = stream
+        stream = nil  // 拒绝旧流在停止期间排队到达的帧和 delegate 回调。
+        if let oldStream { try? await oldStream.stopCapture() }
+        encoder?.shutdown()
+        encoder = nil
+        captureFailed = false
+    }
+
+    @MainActor
+    private func startCapture(_ display: SCDisplay) async throws {
+        log("采集显示器 id=\(display.displayID) \(display.width)x\(display.height)")
         encoder = Encoder(width: display.width, height: display.height, bitrate: bitrate, fps: fps)
+        guard encoder?.isReady == true else {
+            throw NSError(domain: "Encoder", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "H.264 编码器未就绪"])
+        }
         currentDisplayID = display.displayID
-        displayOrigin = CGDisplayBounds(display.displayID).origin
+        currentSize = CGSize(width: display.width, height: display.height)
+        updateMouseMapping(display)
 
         let configuration = SCStreamConfiguration()
         configuration.width = display.width
         configuration.height = display.height
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         configuration.queueDepth = 3
         configuration.showsCursor = true
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -413,13 +485,97 @@ final class App: NSObject, SCStreamOutput {
         configuration.excludesCurrentProcessAudio = true
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
-        let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
-        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "capture"))
-        try stream.addStreamOutput(
-            self, type: .audio, sampleHandlerQueue: DispatchQueue(label: "capture-audio"))
-        self.stream = stream
-        try await stream.startCapture()
+        let newStream = SCStream(filter: filter, configuration: configuration, delegate: self)
+        try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: .main)
+        try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: .main)
+        stream = newStream
+        try await newStream.startCapture()
         log("采集已启动")
+    }
+
+    private func updateMouseMapping(_ display: SCDisplay) {
+        let bounds = CGDisplayBounds(display.displayID)
+        displayOrigin = bounds.origin
+        displayScale = CGPoint(
+            x: bounds.width / CGFloat(display.width), y: bounds.height / CGFloat(display.height))
+    }
+
+    /// 启动、手动切换、热插拔恢复共用串行任务；轮询任务最多排一个。
+    private func enqueueCapture(index: Int? = nil) {
+        if index == nil {
+            guard !reconcileQueued else { return }
+            reconcileQueued = true
+        }
+        let previous = switchTask
+        switchTask = Task { @MainActor in
+            await previous?.value
+            defer { if index == nil { reconcileQueued = false } }
+            do {
+                if displayOptions.mode == "always" { try createVirtualDisplay() }
+                var displays = try await sortedDisplays()
+                if displays.isEmpty && displayOptions.mode == "auto" {
+                    try createVirtualDisplay()
+                    displays = try await sortedDisplays()
+                }
+                if ownedDisplayID != 0 {
+                    if displays.contains(where: { $0.displayID == ownedDisplayID }) {
+                        missingVirtualChecks = 0
+                    } else {
+                        missingVirtualChecks += 1
+                        if missingVirtualChecks >= 5 {
+                            // CGVirtualDisplay 释放不保证立即移除；重启助手让系统清理后重建。
+                            log("[virtual] 托管屏持续不可见，退出等待守护重建")
+                            exit(1)
+                        }
+                    }
+                }
+                guard !displays.isEmpty else {
+                    throw NSError(domain: "Capture", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "没有可用显示器，等待恢复"])
+                }
+                let display: SCDisplay
+                if let index {
+                    guard displays.indices.contains(index) else {
+                        log("显示器序号 \(index) 超出范围（共 \(displays.count) 块）")
+                        return
+                    }
+                    display = displays[index]
+                } else if let current = displays.first(where: { $0.displayID == currentDisplayID }) {
+                    display = current
+                } else if let owned = displays.first(where: { $0.displayID == ownedDisplayID }) {
+                    display = owned
+                } else {
+                    // always 不能悄悄退回系统兜底屏；新建屏尚未出现时下轮重试。
+                    if displayOptions.mode == "always" {
+                        throw NSError(domain: "Capture", code: 2,
+                            userInfo: [NSLocalizedDescriptionKey: "等待虚拟显示器可被采集"])
+                    }
+                    display = displays[0]
+                }
+                let size = CGSize(width: display.width, height: display.height)
+                if stream != nil && !captureFailed && currentDisplayID == display.displayID
+                    && currentSize == size {
+                    updateMouseMapping(display)
+                    if index != nil { captureOnce() }
+                    return
+                }
+                await stopCapture()
+                try await startCapture(display)
+                captureOnce()
+            } catch {
+                log("[capture] 启动/恢复失败，将重试：\(error)")
+                await stopCapture()
+            }
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.stream === stream else { return }
+            log("[capture] 采集意外停止：\(error)")
+            self.captureFailed = true
+            self.enqueueCapture()
+        }
     }
 
     func stream(
@@ -427,7 +583,7 @@ final class App: NSObject, SCStreamOutput {
         didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
         of type: SCStreamOutputType
     ) {
-        guard sampleBuffer.isValid else { return }
+        guard self.stream === stream, sampleBuffer.isValid else { return }
         if type == .audio {
             sendAudio(sampleBuffer)
             return
@@ -443,34 +599,8 @@ final class App: NSObject, SCStreamOutput {
         encoder?.encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
     }
 
-    /// 切换到第 index 块显示器：停掉旧采集、重建编码器、再启动新采集。
     func switchDisplay(_ index: Int) {
-        let previous = switchTask
-        switchTask = Task {
-            await previous?.value
-            do {
-                let displays = try await sortedDisplays()
-                guard index >= 0, index < displays.count else {
-                    log("显示器序号 \(index) 超出范围（共 \(displays.count) 块）")
-                    return
-                }
-                if displays[index].displayID == currentDisplayID {
-                    encoder?.requestKeyframe()
-                    captureOnce()
-                    return
-                }
-                if let stream {
-                    try? await stream.stopCapture()
-                }
-                stream = nil
-                encoder?.shutdown()
-                try await start(displayIndex: index)
-                encoder?.requestKeyframe()
-                captureOnce()
-            } catch {
-                log("切换显示器失败：\(error)")
-            }
-        }
+        enqueueCapture(index: index)
     }
 
     private var audioFrameId: UInt64 = 0
@@ -487,10 +617,12 @@ final class App: NSObject, SCStreamOutput {
 
     /// 静止屏幕时 ScreenCaptureKit 不出帧，这里用 SCScreenshotManager 抓一帧补上
     func captureOnce() {
-        Task {
+        Task { @MainActor in
+            guard let expectedStream = stream, let expectedEncoder = encoder else { return }
+            let displayID = currentDisplayID
             do {
                 let displays = try await sortedDisplays()
-                guard let display = displays.first(where: { $0.displayID == currentDisplayID })
+                guard let display = displays.first(where: { $0.displayID == displayID })
                 else { return }
                 let filter = SCContentFilter(display: display, excludingWindows: [])
                 let config = SCStreamConfiguration()
@@ -500,13 +632,14 @@ final class App: NSObject, SCStreamOutput {
                 config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 let sample = try await SCScreenshotManager.captureSampleBuffer(
                     contentFilter: filter, configuration: config)
+                guard stream === expectedStream, encoder === expectedEncoder,
+                    currentSize == CGSize(width: display.width, height: display.height)
+                else { return }
                 if let pixelBuffer = CMSampleBufferGetImageBuffer(sample) {
                     log("单帧抓取完成，提交编码")
-                    encoder?.requestKeyframe()  // 补的这帧必须是关键帧，否则解码端接不上
-                    encoder?.encode(
+                    expectedEncoder.requestKeyframe()
+                    expectedEncoder.encode(
                         pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()))
-                } else {
-                    log("单帧抓取没有拿到像素缓冲")
                 }
             } catch {
                 log("单帧抓取失败：\(error)")
@@ -514,32 +647,30 @@ final class App: NSObject, SCStreamOutput {
         }
     }
 
-    /// 轮询系统剪贴板，内容变化时通过帧通道发给客户端
+    private var clipboardTimer: DispatchSourceTimer?
+
+    /// 与命令处理共用主队列，避免剪贴板回传和写入互相竞争。
     func startClipboardPolling() {
-        let pasteboard = NSPasteboard.general
-        lastPasteboardChangeCount = pasteboard.changeCount
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            while true {
-                Thread.sleep(forTimeInterval: 0.5)
-                guard let self else { return }
-                let current = NSPasteboard.general
-                let count = current.changeCount
-                if count == self.lastPasteboardChangeCount { continue }
-                self.lastPasteboardChangeCount = count
-                guard let text = current.string(forType: .string),
-                    !text.isEmpty,
-                    text != self.lastSentClipboard,
-                    text.utf8.count < 1_000_000
-                else { continue }
-                self.lastSentClipboard = text
-                log("[clip] 发出剪贴板 \(text.count) 字符")
-                let payload = Data(text.utf8)
-                let header = writeFrameHeader(
-                    frameId: 0, ptsUS: 0, width: 0, height: 0, keyframe: false,
-                    kind: FrameKind.clipboard)
-                emitFrame(header: header, body: payload)
-            }
+        lastPasteboardChangeCount = NSPasteboard.general.changeCount
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let current = NSPasteboard.general
+            let count = current.changeCount
+            guard count != self.lastPasteboardChangeCount else { return }
+            self.lastPasteboardChangeCount = count
+            guard let text = current.string(forType: .string), !text.isEmpty,
+                text != self.lastSentClipboard, text.utf8.count < 1_000_000
+            else { return }
+            self.lastSentClipboard = text
+            log("[clip] 发出剪贴板 \(text.count) 字符")
+            let header = writeFrameHeader(
+                frameId: 0, ptsUS: 0, width: 0, height: 0, keyframe: false, kind: .clipboard)
+            emitFrame(header: header, body: Data(text.utf8))
         }
+        clipboardTimer = timer
+        timer.resume()
     }
 
     func handleCommand(_ line: String) {
@@ -551,7 +682,7 @@ final class App: NSObject, SCStreamOutput {
             postKey(code: code, pressed: parts[2] == "1")
         case "move":
             guard parts.count >= 3, let x = Double(parts[1]), let y = Double(parts[2]) else { return }
-            postMouseMove(x: x, y: y)
+            postMouseMove(x: x * displayScale.x, y: y * displayScale.y)
         case "click":
             guard parts.count >= 2 else { return }
             postClick(pressed: parts[1] == "1")
@@ -582,7 +713,6 @@ final class App: NSObject, SCStreamOutput {
             encoder?.requestKeyframe()
             captureOnce()
         case "quit":
-            running = false
             exit(0)
         default:
             log("未知命令：\(line)")
@@ -595,27 +725,19 @@ struct Helper {
     static func main() {
         let fps = 30
         let bitrate = 12_000_000
-        let app = App(bitrate: bitrate, fps: fps)
+        let app = App(bitrate: bitrate, fps: fps, displayOptions: DisplayOptions.parse())
+        app.begin()
 
+        // stdin 只在后台读取，状态修改和输入注入交回主队列。
         // stdin 读命令
         DispatchQueue.global(qos: .userInitiated).async {
             while let line = readLine(strippingNewline: true) {
-                app.handleCommand(line)
+                DispatchQueue.main.async { app.handleCommand(line) }
             }
             exit(0)
         }
 
         app.startClipboardPolling()
-
-        Task {
-            do {
-                try await app.start()
-            } catch {
-                log("启动失败：\(error)")
-                exit(1)
-            }
-        }
-
         RunLoop.main.run()
     }
 }

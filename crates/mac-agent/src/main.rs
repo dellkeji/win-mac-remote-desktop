@@ -16,7 +16,7 @@ use proto::{
 };
 use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{mpsc as std_mpsc, Arc};
 use tokio::sync::watch;
 use transport::{Identity, Session};
@@ -29,20 +29,24 @@ struct Options {
     port: u16,
     width: u16,
     height: u16,
+    virtual_display: String,
 }
 
 impl Options {
     fn parse() -> Result<Self> {
-        let mut dir = std::env::var_os("HOME")
+        let home = std::env::var_os("HOME")
             .map(PathBuf::from)
-            .ok_or_else(|| anyhow!("读不到 HOME"))?
-            .join(".config/win-mac-remote");
+            .ok_or_else(|| anyhow!("读不到 HOME"))?;
+        Self::parse_from(home, std::env::args().skip(1))
+    }
+
+    fn parse_from(home: PathBuf, mut args: impl Iterator<Item = String>) -> Result<Self> {
+        let mut dir = home.join(".config/win-mac-remote");
         let mut helper = PathBuf::new();
         let mut port = DEFAULT_PORT;
         let mut width = 1920u16;
         let mut height = 1080u16;
-
-        let mut args = std::env::args().skip(1);
+        let mut virtual_display = "auto".to_owned();
         while let Some(argument) = args.next() {
             match argument.as_str() {
                 "--dir" => dir = PathBuf::from(args.next().context("--dir 缺少参数")?),
@@ -50,11 +54,25 @@ impl Options {
                 "--port" => port = args.next().context("--port 缺少参数")?.parse()?,
                 "--width" => width = args.next().context("--width 缺少参数")?.parse()?,
                 "--height" => height = args.next().context("--height 缺少参数")?.parse()?,
+                "--virtual-display" => {
+                    virtual_display = args.next().context("--virtual-display 缺少参数")?;
+                }
                 other => bail!("未知参数 {other}"),
             }
         }
         if helper.as_os_str().is_empty() {
             bail!("必须用 --helper 指定采集编码助手路径");
+        }
+        if port == 0 {
+            bail!("端口必须在 1..=65535 范围内");
+        }
+        if !matches!(virtual_display.as_str(), "auto" | "always" | "off") {
+            bail!("--virtual-display 必须是 auto、always 或 off");
+        }
+        for (name, value) in [("width", width), ("height", height)] {
+            if !(320..=8192).contains(&value) || value % 2 != 0 {
+                bail!("--{name} 必须是 320..=8192 的偶数");
+            }
         }
         Ok(Self {
             dir,
@@ -62,13 +80,13 @@ impl Options {
             port,
             width,
             height,
+            virtual_display,
         })
     }
 }
 
 /// 采集编码助手：子进程 + 两个方向的数据通道。
 struct Helper {
-    _child: Child,
     handle: HelperHandle,
 }
 
@@ -82,13 +100,21 @@ struct HelperHandle {
 }
 
 impl Helper {
-    fn spawn(path: &PathBuf) -> Result<Self> {
-        let mut child = Command::new(path)
+    fn spawn(options: &Options) -> Result<Self> {
+        let mut child = Command::new(&options.helper)
+            .args([
+                "--virtual-display",
+                &options.virtual_display,
+                "--width",
+                &options.width.to_string(),
+                "--height",
+                &options.height.to_string(),
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .with_context(|| format!("启动助手失败：{}", path.display()))?;
+            .with_context(|| format!("启动助手失败：{}", options.helper.display()))?;
 
         let mut stdin = child.stdin.take().context("拿不到助手 stdin")?;
         let stdout = child.stdout.take().context("拿不到助手 stdout")?;
@@ -144,10 +170,20 @@ impl Helper {
                     }
                 }
             }
+            // EOF 或损坏帧都是助手通道失效，不能继续接受黑屏连接。
+            std::process::exit(1);
+        });
+
+        // 助手退出时不能留下“能连接却没有画面”的服务；由 launchd 重建整条链。
+        std::thread::spawn(move || {
+            match child.wait() {
+                Ok(status) => eprintln!("采集助手已退出（{status}），agent 退出等待守护恢复"),
+                Err(error) => eprintln!("等待采集助手失败：{error}"),
+            }
+            std::process::exit(1);
         });
 
         Ok(Self {
-            _child: child,
             handle: HelperHandle {
                 commands: command_tx,
                 frames: frame_rx,
@@ -205,8 +241,8 @@ async fn main() -> Result<()> {
         );
     }
 
-    let helper = Helper::spawn(&options.helper)?;
-    eprintln!("采集助手已启动：{}", options.helper.display());
+    let helper = Helper::spawn(&options)?;
+    eprintln!("采集助手已拉起：{}", options.helper.display());
 
     let bind: std::net::SocketAddr = format!("0.0.0.0:{}", options.port).parse()?;
     let endpoint = transport::server_endpoint(&identity, allowed, bind)?;
@@ -403,6 +439,61 @@ fn apply_input(event: InputEvent, preset: ModifierPreset, helper: &HelperHandle)
         }
         InputEvent::Wheel { dx, dy } => {
             let _ = helper.commands.send(format!("wheel {dx} {dy}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Result<Options> {
+        Options::parse_from(
+            PathBuf::from("/Users/test"),
+            ["--helper", "/helper"]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn default_display_options() {
+        let options = parse(&[]).unwrap();
+        assert_eq!(options.virtual_display, "auto");
+        assert_eq!((options.width, options.height), (1920, 1080));
+    }
+
+    #[test]
+    fn explicit_virtual_display_modes() {
+        for mode in ["auto", "always", "off"] {
+            let options = parse(&[
+                "--virtual-display",
+                mode,
+                "--width",
+                "2560",
+                "--height",
+                "1440",
+            ])
+            .unwrap();
+            assert_eq!(options.virtual_display, mode);
+            assert_eq!((options.width, options.height), (2560, 1440));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_display_options() {
+        for arguments in [
+            vec!["--virtual-display", "unknown"],
+            vec!["--virtual-display"],
+            vec!["--width", "0"],
+            vec!["--width", "1919"],
+            vec!["--height", "8194"],
+            vec!["--height", "text"],
+            vec!["--port", "0"],
+            vec!["--unknown"],
+        ] {
+            assert!(parse(&arguments).is_err(), "{arguments:?}");
         }
     }
 }
