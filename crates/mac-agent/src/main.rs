@@ -318,6 +318,12 @@ async fn handle_session(
                             let _ = helper.commands.send(format!("clip {encoded}"));
                         }
                     }
+                    Message::SetQuality(quality) => {
+                        eprintln!("码率设置：{} kbps", quality.max_bitrate_kbps);
+                        let _ = helper
+                            .commands
+                            .send(format!("bitrate {}", quality.max_bitrate_kbps));
+                    }
                     Message::RequestKeyframe => {
                         let _ = helper.commands.send("keyframe".to_owned());
                     }

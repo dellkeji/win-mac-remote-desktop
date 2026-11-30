@@ -105,15 +105,24 @@ final class Encoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(
             session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        // 关键帧间隔 1 秒：静止屏幕下补帧频繁，短 GOP 恢复更快
         VTSessionSetProperty(
             session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            value: NSNumber(value: fps * 2))
+            value: NSNumber(value: fps))
         VTSessionSetProperty(
             session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(
             session, key: kVTCompressionPropertyKey_AverageBitRate,
             value: NSNumber(value: bitrate))
         VTCompressionSessionPrepareToEncodeFrames(session)
+    }
+
+    func setBitrate(kbps: Int) {
+        guard let session else { return }
+        let result = VTSessionSetProperty(
+            session, key: kVTCompressionPropertyKey_AverageBitRate,
+            value: NSNumber(value: kbps * 1000))
+        log("码率调整为 \(kbps) kbps，结果 \(result)")
     }
 
     func requestKeyframe() {
@@ -174,6 +183,9 @@ final class Encoder {
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let ptsUS = UInt64(max(0, pts.seconds) * 1_000_000)
 
+        if frameId % 60 == 0 {
+            log("已编码 \(frameId) 帧，keyframe=\(keyframe)")
+        }
         frameId += 1
         let header = writeFrameHeader(
             frameId: frameId, ptsUS: ptsUS, width: width, height: height, keyframe: keyframe)
@@ -307,6 +319,35 @@ final class App: NSObject, SCStreamOutput {
         encoder.encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
     }
 
+    /// 静止屏幕时 ScreenCaptureKit 不出帧，这里用 SCScreenshotManager 抓一帧补上
+    func captureOnce() {
+        Task {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(
+                    false, onScreenWindowsOnly: true)
+                guard let display = content.displays.first else { return }
+                let filter = SCContentFilter(display: display, excludingWindows: [])
+                let config = SCStreamConfiguration()
+                config.width = display.width
+                config.height = display.height
+                config.showsCursor = true
+                config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                let sample = try await SCScreenshotManager.captureSampleBuffer(
+                    contentFilter: filter, configuration: config)
+                if let pixelBuffer = CMSampleBufferGetImageBuffer(sample) {
+                    log("单帧抓取完成，提交编码")
+                    encoder.requestKeyframe()  // 补的这帧必须是关键帧，否则解码端接不上
+                    encoder.encode(
+                        pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()))
+                } else {
+                    log("单帧抓取没有拿到像素缓冲")
+                }
+            } catch {
+                log("单帧抓取失败：\(error)")
+            }
+        }
+    }
+
     /// 轮询系统剪贴板，内容变化时通过帧通道发给客户端
     func startClipboardPolling() {
         let pasteboard = NSPasteboard.general
@@ -367,8 +408,12 @@ final class App: NSObject, SCStreamOutput {
             // 记下变更计数，避免把自己刚写入的内容再发回去
             lastPasteboardChangeCount = pasteboard.changeCount
             lastSentClipboard = text
+        case "bitrate":
+            guard parts.count >= 2, let kbps = Int(parts[1]) else { return }
+            encoder.setBitrate(kbps: kbps)
         case "keyframe":
             encoder.requestKeyframe()
+            captureOnce()
         case "quit":
             running = false
             exit(0)

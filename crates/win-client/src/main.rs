@@ -24,6 +24,7 @@ struct Options {
     expect: Fingerprint,
     dir: PathBuf,
     test_input: bool,
+    bitrate_kbps: u32,
 }
 
 impl Options {
@@ -39,10 +40,12 @@ impl Options {
         let mut args = std::env::args().skip(1);
         let mut print_only = false;
         let mut test_input = false;
+        let mut bitrate_kbps = 12_000u32;
         while let Some(argument) = args.next() {
             match argument.as_str() {
                 "--print" => print_only = true,
                 "--test-input" => test_input = true,
+                "--bitrate" => bitrate_kbps = args.next().context("--bitrate 缺少参数")?.parse()?,
                 "--addr" => {
                     addr = Some(
                         args.next()
@@ -71,6 +74,7 @@ impl Options {
             expect: expect.context("必须指定 --expect（Mac 端指纹）")?,
             dir,
             test_input,
+            bitrate_kbps,
         })
     }
 }
@@ -126,6 +130,7 @@ fn main() -> Result<()> {
 
     let addr = options.addr;
     let test_input = options.test_input;
+    let bitrate_kbps = options.bitrate_kbps;
     let expect = options.expect;
     let dir = options.dir.clone();
     std::thread::spawn(move || {
@@ -206,6 +211,14 @@ fn main() -> Result<()> {
                 eprintln!("[test] 已发送测试按键 h e l");
             }
 
+            // 告诉 Mac 端使用多大码率
+            let quality = Message::SetQuality(proto::QualitySettings {
+                mode: proto::QualityMode::Text,
+                max_fps: 30,
+                max_bitrate_kbps: bitrate_kbps,
+            });
+            let _ = control.send_control(&quality).await;
+
             let (mut control_sender, mut control_receiver) = control.split_channels();
 
             tokio::spawn(async move {
@@ -259,7 +272,6 @@ fn main() -> Result<()> {
         .context("等待握手超时")?;
     println!("远端画面：{screen_width}x{screen_height}");
 
-    // 按屏幕留边，避免窗口比屏幕还大被 Windows 挤到屏幕外
     let window_width = (screen_width as usize).min(DEFAULT_WINDOW_WIDTH).max(320);
     let window_height = (screen_height as usize).min(DEFAULT_WINDOW_HEIGHT).max(240);
 
@@ -294,7 +306,7 @@ fn main() -> Result<()> {
     let mut clipboard = arboard::Clipboard::new().ok();
     let mut last_clipboard = String::new();
     let mut last_clipboard_poll = Instant::now();
-    let mut positioned = false;
+    let started = Instant::now();
     let mut seen_keyframe = false;
     let mut last_stats = Instant::now();
 
@@ -432,8 +444,8 @@ fn main() -> Result<()> {
 
         window.update_with_buffer(&buffer, window_width, window_height)?;
         // 有些系统会在首次显示后重新摆放窗口，这里再纠正一次
-        if !positioned {
-            positioned = true;
+        // 启动后两秒内持续纠正位置：Windows 有时会在显示后重新摆放窗口
+        if started.elapsed() < Duration::from_secs(2) {
             window.set_position(40, 40);
         }
 

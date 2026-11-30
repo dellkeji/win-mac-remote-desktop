@@ -83,8 +83,12 @@ bash scripts/mac/start-agent.sh --stop
 ```bash
 cargo build --release -p win-client
 ./target/release/win-client.exe --print                     # 拿到本机指纹，填到 Mac 端
-./target/release/win-client.exe --addr <Mac IP>:40443 --expect <Mac 端指纹>
+./target/release/win-client.exe --addr <Mac IP>:40443 --expect <Mac 端指纹> [--bitrate 20000]
 ```
+
+`--bitrate` 单位 kbps，默认 12000；看代码可以把码率调到 20000。
+
+> 全屏 1:1 模式暂时没做：Windows 会把无边框全屏窗口摆到屏幕外，先保留可用的窗口模式。
 
 窗口出现后**点一下窗口**让它获得焦点，再用键盘输入。`--test-input` 会在连接后自动发几个按键，用于自检注入链路。
 
