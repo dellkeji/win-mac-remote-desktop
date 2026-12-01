@@ -24,6 +24,13 @@ signing_fail() {
 
 # 不允许将构建、发布或清理重定向到符号链接指向的其他目录。
 [[ "$(uname -s)" == Darwin ]] || fail "本脚本只能在 macOS 上构建"
+# rustup 默认只把 cargo 装进 ~/.cargo/bin，登录终端和 SSH 的默认 PATH 都不含它；
+# 放在编译前检查，别等 Swift 编译完才发现缺工具。
+export PATH="$HOME/.cargo/bin:$PATH"
+for tool in cargo swiftc clang codesign ditto security openssl; do
+  command -v "$tool" >/dev/null 2>&1 \
+    || fail "找不到 $tool。cargo 需要 rustup 安装（~/.cargo/bin），其余需要 Xcode 命令行工具（xcode-select --install）"
+done
 for directory in "$DIST" "$BUILD" "$APP"; do
   [[ ! -L "$directory" ]] || fail "拒绝符号链接路径：$directory"
   [[ ! -e "$directory" || -d "$directory" ]] || fail "不是目录：$directory"
