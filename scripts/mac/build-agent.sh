@@ -113,7 +113,8 @@ if [[ -n "${CODESIGN_IDENTITY+x}" ]]; then
 else
   # 显示当前指定要求，但不能把 requirement 中的 root/anchor 哈希误当 leaf。
   # codesign 导出的 0 号 DER 证书才是实际 leaf；只暂存公开证书，不写持久指纹。
-  codesign -d -r- --extract-certificates "$WORK/current-cert-" "$APP" \
+  # 注意必须写成 --extract-certificates=前缀：写成空格分隔时，前缀会被当成待检查的目标路径。
+  codesign -d -r- --extract-certificates="$WORK/current-cert-" "$APP" \
     || signing_fail "不能提取当前 App 的签名证书；请显式指定原证书 SHA1"
   [[ -f "$WORK/current-cert-0" && ! -L "$WORK/current-cert-0" ]] \
     || signing_fail "当前 App 没有 leaf 证书（可能是 ad-hoc 签名）；请显式指定证书 SHA1"
