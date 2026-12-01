@@ -381,6 +381,26 @@ private struct DisplayOptions {
     }
 }
 
+/// 权限拒绝不是显示器热插拔：仅轮询非交互预检，不反复向 SCK 申请。
+private struct CapturePermissionGate {
+    private(set) var waitingForGrant = false
+    private(set) var rejectedByCapture = false
+
+    mutating func canAttempt(preflightGranted: Bool) -> Bool {
+        if !preflightGranted {
+            waitingForGrant = true
+            rejectedByCapture = false
+            return false
+        }
+        waitingForGrant = false
+        return !rejectedByCapture
+    }
+
+    mutating func recordDenial() {
+        rejectedByCapture = true
+    }
+}
+
 final class App: NSObject, SCStreamOutput, SCStreamDelegate {
     // 采集回调、命令、编码器生命周期统一在主队列；异步重建另用 task 链串行化。
     private var stream: SCStream?
@@ -398,6 +418,7 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
     private var displayTimer: DispatchSourceTimer?
     private var reconcileQueued = false
     private var captureFailed = false
+    private var permissionGate = CapturePermissionGate()
     var lastPasteboardChangeCount = 0
     var lastSentClipboard = ""
 
@@ -500,6 +521,18 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
             x: bounds.width / CGFloat(display.width), y: bounds.height / CGFloat(display.height))
     }
 
+    /// 即使预检为 true，SCK 也可能因签名记录不匹配而拒绝；此时锁住重试。
+    private func recordPermissionError(_ error: Error) -> Bool {
+        let error = error as NSError
+        guard error.domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain", error.code == -3801
+        else { return false }
+        if !permissionGate.rejectedByCapture {
+            log("[permission] SCK 拒绝录屏授权；已暂停采集请求。请重新授权当前签名的 App 并重启服务")
+        }
+        permissionGate.recordDenial()
+        return true
+    }
+
     /// 启动、手动切换、热插拔恢复共用串行任务；轮询任务最多排一个。
     private func enqueueCapture(index: Int? = nil) {
         if index == nil {
@@ -510,6 +543,15 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         switchTask = Task { @MainActor in
             await previous?.value
             defer { if index == nil { reconcileQueued = false } }
+            let wasWaiting = permissionGate.waitingForGrant
+            guard permissionGate.canAttempt(preflightGranted: CGPreflightScreenCaptureAccess()) else {
+                if !wasWaiting && permissionGate.waitingForGrant {
+                    log("[permission] 当前签名未获录屏授权；等待授权，不重复弹框。请在系统设置中重新添加当前 App 后重启服务")
+                }
+                if stream != nil { await stopCapture() }
+                return
+            }
+            if wasWaiting { log("[permission] 录屏预检已通过，恢复采集") }
             do {
                 if displayOptions.mode == "always" { try createVirtualDisplay() }
                 var displays = try await sortedDisplays()
@@ -563,7 +605,9 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                 try await startCapture(display)
                 captureOnce()
             } catch {
-                log("[capture] 启动/恢复失败，将重试：\(error)")
+                if !recordPermissionError(error) {
+                    log("[capture] 启动/恢复失败，将重试：\(error)")
+                }
                 await stopCapture()
             }
         }
@@ -572,7 +616,9 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.stream === stream else { return }
-            log("[capture] 采集意外停止：\(error)")
+            if !self.recordPermissionError(error) {
+                log("[capture] 采集意外停止：\(error)")
+            }
             self.captureFailed = true
             self.enqueueCapture()
         }
@@ -618,7 +664,8 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
     /// 静止屏幕时 ScreenCaptureKit 不出帧，这里用 SCScreenshotManager 抓一帧补上
     func captureOnce() {
         Task { @MainActor in
-            guard let expectedStream = stream, let expectedEncoder = encoder else { return }
+            guard !permissionGate.rejectedByCapture, CGPreflightScreenCaptureAccess(),
+                let expectedStream = stream, let expectedEncoder = encoder else { return }
             let displayID = currentDisplayID
             do {
                 let displays = try await sortedDisplays()
@@ -642,7 +689,11 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                         pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()))
                 }
             } catch {
-                log("单帧抓取失败：\(error)")
+                if recordPermissionError(error) {
+                    await stopCapture()
+                } else {
+                    log("单帧抓取失败：\(error)")
+                }
             }
         }
     }
