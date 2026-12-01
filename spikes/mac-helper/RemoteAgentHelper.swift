@@ -12,7 +12,7 @@
 // stdin 命令（每行一条）：
 //   vk <macOS 虚拟键码> <0|1>   按下/抬起一个键
 //   move <x> <y>                移动鼠标（屏幕像素坐标）
-//   click <0|1> <0|1>           左键按下/抬起
+//   click/rclick/mclick <0|1>    左/右/中键按下/抬起
 //   wheel <dx> <dy>             滚轮（像素单位）
 //   keyframe                    下一帧强制关键帧
 //   quit                        退出
@@ -48,6 +48,16 @@ private enum FrameKind: UInt8 {
     case clipboard = 2
     /// 音频：交错 s16le PCM，帧头 width = 采样率，height = 声道数。
     case audio = 3
+    /// 助手私有状态：body 为一个 StatusReport 数值，帧头宽高为零。
+    case status = 4
+}
+
+/// 与 proto::StatusReport 的 wire 数值保持一致。
+private enum StatusReport: UInt8 {
+    case ok = 0
+    case missingScreenCapturePermission = 1
+    case missingAccessibilityPermission = 2
+    case waitingForScreenApproval = 3
 }
 
 /// 多个线程（编码回调、剪贴板轮询、音频回调）都要写 stdout，
@@ -309,10 +319,17 @@ private let encodeCallback: VTCompressionOutputCallback = {
 
 // MARK: - 输入注入
 
+// 所有注入和清理均由主队列执行，只记录本助手实际注入的键/按钮。
+private var heldKeys = Set<UInt16>()
+private var heldButtons = Set<UInt32>()
+
 private func postKey(code: UInt16, pressed: Bool) {
+    guard pressed || heldKeys.contains(code) else { return }
     let source = CGEventSource(stateID: .hidSystemState)
-    CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: pressed)?
-        .post(tap: .cghidEventTap)
+    guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: pressed)
+    else { return }
+    event.post(tap: .cghidEventTap)
+    if pressed { heldKeys.insert(code) } else { heldKeys.remove(code) }
 }
 
 /// 当前被采集显示器在全局坐标（点）里的左上角。客户端发来的坐标相对于被采集的那块屏，
@@ -321,21 +338,54 @@ private var displayOrigin = CGPoint.zero
 
 private func postMouseMove(x: Double, y: Double) {
     let source = CGEventSource(stateID: .hidSystemState)
+    let type: CGEventType
+    let button: CGMouseButton
+    if heldButtons.contains(CGMouseButton.left.rawValue) {
+        type = .leftMouseDragged
+        button = .left
+    } else if heldButtons.contains(CGMouseButton.right.rawValue) {
+        type = .rightMouseDragged
+        button = .right
+    } else if heldButtons.contains(CGMouseButton.center.rawValue) {
+        type = .otherMouseDragged
+        button = .center
+    } else {
+        type = .mouseMoved
+        button = .left
+    }
     CGEvent(
-        mouseEventSource: source, mouseType: .mouseMoved,
+        mouseEventSource: source, mouseType: type,
         mouseCursorPosition: CGPoint(x: x + displayOrigin.x, y: y + displayOrigin.y),
-        mouseButton: .left
+        mouseButton: button
     )?.post(tap: .cghidEventTap)
 }
 
-private func postClick(pressed: Bool, right: Bool = false) {
+private func postClick(pressed: Bool, button: CGMouseButton = .left) {
+    guard pressed || heldButtons.contains(button.rawValue) else { return }
     let source = CGEventSource(stateID: .hidSystemState)
     let location = CGEvent(source: nil)?.location ?? .zero
-    let button: CGMouseButton = right ? .right : .left
-    let type: CGEventType =
-        right ? (pressed ? .rightMouseDown : .rightMouseUp) : (pressed ? .leftMouseDown : .leftMouseUp)
-    CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: location, mouseButton: button)?
-        .post(tap: .cghidEventTap)
+    let type: CGEventType
+    switch button {
+    case .left: type = pressed ? .leftMouseDown : .leftMouseUp
+    case .right: type = pressed ? .rightMouseDown : .rightMouseUp
+    case .center: type = pressed ? .otherMouseDown : .otherMouseUp
+    default: return // 不做 Back/Forward。
+    }
+    guard let event = CGEvent(
+        mouseEventSource: source, mouseType: type, mouseCursorPosition: location, mouseButton: button)
+    else { return }
+    event.post(tap: .cghidEventTap)
+    if pressed { heldButtons.insert(button.rawValue) } else { heldButtons.remove(button.rawValue) }
+}
+
+private func releaseHeldInput() {
+    // 失去辅助功能权限后 CGEventPost 会被系统丢弃；此时清空记录会让键永久卡住。
+    // 保留记录，等权限恢复（reportStatus 检测到信任跳变）再补发抬起。
+    guard AXIsProcessTrusted() else { return }
+    for code in heldKeys.sorted() { postKey(code: code, pressed: false) }
+    for code in heldButtons.sorted() {
+        if let button = CGMouseButton(rawValue: code) { postClick(pressed: false, button: button) }
+    }
 }
 
 private func postWheel(dx: Int32, dy: Int32) {
@@ -418,7 +468,10 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
     private var displayTimer: DispatchSourceTimer?
     private var reconcileQueued = false
     private var captureFailed = false
+    private var hasCapturedFrame = false
+    private var lastStatus: StatusReport?
     private var permissionGate = CapturePermissionGate()
+    private var lastAccessibilityGranted: Bool?
     var lastPasteboardChangeCount = 0
     var lastSentClipboard = ""
 
@@ -462,19 +515,58 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         return sorted
     }
 
+    /// 仅使用非交互预检，不请求授权、不修改 TCC。采集不可用优先于辅助功能缺失。
+    private func reportStatus() {
+        let screenGranted = CGPreflightScreenCaptureAccess()
+        let accessibilityGranted = AXIsProcessTrusted()
+        if accessibilityGranted && lastAccessibilityGranted == false {
+            log("[input] 辅助功能权限恢复，补发权限丢失期间未能抬起的按键")
+            releaseHeldInput()
+        }
+        lastAccessibilityGranted = accessibilityGranted
+        let status: StatusReport
+        if !screenGranted || permissionGate.rejectedByCapture {
+            status = .missingScreenCapturePermission
+        } else if stream == nil || captureFailed || !hasCapturedFrame || encoder?.isReady != true {
+            status = .waitingForScreenApproval
+        } else if !accessibilityGranted {
+            status = .missingAccessibilityPermission
+        } else {
+            status = .ok
+        }
+        guard status != lastStatus else { return }
+        lastStatus = status
+        log("[status] 状态变更：\(status)")
+        let header = writeFrameHeader(
+            frameId: 0, ptsUS: 0, width: 0, height: 0, keyframe: false, kind: .status)
+        emitFrame(header: header, body: Data([status.rawValue]))
+    }
+
     func begin() {
+        reportStatus()
         enqueueCapture()
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 2, repeating: 2)
-        timer.setEventHandler { [weak self] in self?.enqueueCapture() }
+        timer.setEventHandler { [weak self] in
+            self?.reportStatus()
+            self?.enqueueCapture()
+        }
         displayTimer = timer
         timer.resume()
+    }
+
+    func shutdown(code: Int32 = 0) {
+        // quit/EOF（包括父进程退出）必须先处理主队列上已排队的命令，再抬起本助手输入。
+        releaseHeldInput()
+        exit(code)
     }
 
     @MainActor
     private func stopCapture() async {
         let oldStream = stream
         stream = nil  // 拒绝旧流在停止期间排队到达的帧和 delegate 回调。
+        hasCapturedFrame = false
+        reportStatus()
         if let oldStream { try? await oldStream.stopCapture() }
         encoder?.shutdown()
         encoder = nil
@@ -498,7 +590,7 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         configuration.height = display.height
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         configuration.queueDepth = 3
-        configuration.showsCursor = true
+        configuration.showsCursor = false
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         configuration.capturesAudio = true
         configuration.sampleRate = 48_000
@@ -542,7 +634,10 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         let previous = switchTask
         switchTask = Task { @MainActor in
             await previous?.value
-            defer { if index == nil { reconcileQueued = false } }
+            defer {
+                if index == nil { reconcileQueued = false }
+                reportStatus()
+            }
             let wasWaiting = permissionGate.waitingForGrant
             guard permissionGate.canAttempt(preflightGranted: CGPreflightScreenCaptureAccess()) else {
                 if !wasWaiting && permissionGate.waitingForGrant {
@@ -567,7 +662,7 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                         if missingVirtualChecks >= 5 {
                             // CGVirtualDisplay 释放不保证立即移除；重启助手让系统清理后重建。
                             log("[virtual] 托管屏持续不可见，退出等待守护重建")
-                            exit(1)
+                            self.shutdown(code: 1)
                         }
                     }
                 }
@@ -620,6 +715,7 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                 log("[capture] 采集意外停止：\(error)")
             }
             self.captureFailed = true
+            self.reportStatus()
             self.enqueueCapture()
         }
     }
@@ -642,6 +738,10 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
             status == SCFrameStatus.complete.rawValue
         else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if !hasCapturedFrame {
+            hasCapturedFrame = true
+            reportStatus()
+        }
         encoder?.encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
     }
 
@@ -675,7 +775,7 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                 let config = SCStreamConfiguration()
                 config.width = display.width
                 config.height = display.height
-                config.showsCursor = true
+                config.showsCursor = false
                 config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 let sample = try await SCScreenshotManager.captureSampleBuffer(
                     contentFilter: filter, configuration: config)
@@ -683,6 +783,8 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                     currentSize == CGSize(width: display.width, height: display.height)
                 else { return }
                 if let pixelBuffer = CMSampleBufferGetImageBuffer(sample) {
+                    hasCapturedFrame = true
+                    reportStatus()
                     log("单帧抓取完成，提交编码")
                     expectedEncoder.requestKeyframe()
                     expectedEncoder.encode(
@@ -727,6 +829,11 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
     func handleCommand(_ line: String) {
         let parts = line.split(separator: " ").map(String.init)
         guard let command = parts.first else { return }
+        if ["vk", "move", "click", "rclick", "mclick", "wheel"].contains(command)
+            && !AXIsProcessTrusted() {
+            reportStatus()
+            return // 辅助功能不可用时不注入，也不弹出授权对话框。
+        }
         switch command {
         case "vk":
             guard parts.count >= 3, let code = UInt16(parts[1]) else { return }
@@ -739,7 +846,10 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
             postClick(pressed: parts[1] == "1")
         case "rclick":
             guard parts.count >= 2 else { return }
-            postClick(pressed: parts[1] == "1", right: true)
+            postClick(pressed: parts[1] == "1", button: .right)
+        case "mclick":
+            guard parts.count >= 2 else { return }
+            postClick(pressed: parts[1] == "1", button: .center)
         case "wheel":
             guard parts.count >= 3, let dx = Int32(parts[1]), let dy = Int32(parts[2]) else { return }
             postWheel(dx: dx, dy: dy)
@@ -764,7 +874,7 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
             encoder?.requestKeyframe()
             captureOnce()
         case "quit":
-            exit(0)
+            shutdown()
         default:
             log("未知命令：\(line)")
         }
@@ -785,7 +895,7 @@ struct Helper {
             while let line = readLine(strippingNewline: true) {
                 DispatchQueue.main.async { app.handleCommand(line) }
             }
-            exit(0)
+            DispatchQueue.main.async { app.shutdown() }
         }
 
         app.startClipboardPolling()

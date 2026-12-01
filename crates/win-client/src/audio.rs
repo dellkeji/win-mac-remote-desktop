@@ -141,6 +141,20 @@ where
 }
 
 impl AudioSink {
+    /// 会话结束时清除旧音频、预热状态、重采样相位与统计。
+    /// 与 push 同由网络线程调用；设备回调只访问 shared，不会跨会话播放旧数据。
+    pub fn reset(&self) {
+        if let Ok(mut state) = self.resample.lock() {
+            *state = ResampleState::default();
+        }
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.samples.clear();
+            shared.primed = false;
+        }
+        self.stats.chunks.store(0, Ordering::Relaxed);
+        self.stats.peak.store(0, Ordering::Relaxed);
+    }
+
     /// 取出并清零统计：(收到的块数, 峰值幅度 0..32768)。
     pub fn take_stats(&self) -> (u64, u32) {
         (
@@ -239,5 +253,59 @@ impl AudioSink {
             state.last[channel] = input[(frames - 1) * channels + channel];
         }
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sink() -> AudioSink {
+        AudioSink {
+            shared: Arc::new(Mutex::new(Shared {
+                samples: VecDeque::new(),
+                primed: false,
+            })),
+            device_rate: 48_000,
+            device_channels: 2,
+            resample: Arc::new(Mutex::new(ResampleState::default())),
+            stats: Arc::new(Stats::default()),
+        }
+    }
+
+    #[test]
+    fn reset_clears_samples_priming_resampling_and_counters() {
+        let sink = sink();
+        sink.push(44_100, 1, &[0xFF, 0x7F, 0, 0, 0xFF, 0x7F]);
+        sink.shared.lock().unwrap().primed = true;
+        assert!(!sink.shared.lock().unwrap().samples.is_empty());
+        assert!(!sink.resample.lock().unwrap().last.is_empty());
+        sink.reset();
+        let shared = sink.shared.lock().unwrap();
+        assert!(shared.samples.is_empty());
+        assert!(!shared.primed);
+        let state = sink.resample.lock().unwrap();
+        assert_eq!(state.position, 0.0);
+        assert!(state.last.is_empty());
+        assert_eq!(sink.take_stats(), (0, 0));
+    }
+
+    #[test]
+    fn reset_starts_new_session_like_a_fresh_sink() {
+        let reused = sink();
+        let fresh = sink();
+        let pcm = [0, 0, 0xFF, 0x7F, 0, 0, 0xFF, 0x7F];
+        reused.push(44_100, 1, &pcm);
+        reused.reset();
+        reused.push(44_100, 1, &pcm);
+        fresh.push(44_100, 1, &pcm);
+        assert_eq!(
+            reused.shared.lock().unwrap().samples,
+            fresh.shared.lock().unwrap().samples
+        );
+        assert_eq!(reused.take_stats(), fresh.take_stats());
+        reused.reset();
+        reused.reset();
+        assert!(reused.shared.lock().unwrap().samples.is_empty());
     }
 }

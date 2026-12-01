@@ -4,7 +4,7 @@
 #
 # 用法（CLI 覆盖同名环境变量）：
 #   ./start-agent.sh [--port 40443] [--width 1920] [--height 1080] \
-#     [--virtual-display auto|always|off] [--stop]
+#     [--virtual-display auto|always|off] [--stop|--status]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -19,6 +19,7 @@ WIDTH="${WIDTH:-1920}"
 HEIGHT="${HEIGHT:-1080}"
 VIRTUAL_DISPLAY="${VIRTUAL_DISPLAY:-auto}"
 STOP=false
+STATUS=false
 
 fail() {
   echo "错误：$*" >&2
@@ -41,9 +42,31 @@ while [[ $# -gt 0 ]]; do
       STOP=true
       shift
       ;;
+    --status)
+      STATUS=true
+      shift
+      ;;
     *) fail "未知参数：$1" ;;
   esac
 done
+
+if [[ "$STATUS" == true ]]; then
+  [[ "$STOP" == false ]] || fail "--status 与 --stop 不能同时使用"
+  # 只读诊断：不创建目录、不写 plist、不启动/停止服务，也不要求启动参数有效。
+  STATUS_RESULT=0
+  echo "App：$AGENT_APP"
+  if codesign --verify --deep --strict "$AGENT_APP"; then
+    echo "App 签名验证通过"
+  else
+    echo "App 不存在或签名无效" >&2
+    STATUS_RESULT=1
+  fi
+  if ! launchctl print "gui/$(id -u)/$LABEL"; then
+    echo "当前 GUI 会话未加载此 LaunchAgent" >&2
+    STATUS_RESULT=1
+  fi
+  exit "$STATUS_RESULT"
+fi
 
 validate_number() {
   local name="$1" value="$2" minimum="$3" maximum="$4"
@@ -73,6 +96,9 @@ fi
 
 [[ -x "$AGENT" ]] || fail "agent 不存在或不可执行：$AGENT（请先运行 build-agent.sh）"
 [[ -x "$HELPER" ]] || fail "helper 不存在或不可执行：$HELPER（请先运行 build-agent.sh）"
+# 在写 plist 或 bootout 之前验签，坏包不能导致当前可用服务被停止。
+codesign --verify --deep --strict "$AGENT_APP" \
+  || fail "App 签名无效；未修改配置或重启服务，请先运行 build-agent.sh 修复：$AGENT_APP"
 
 xml_escape() {
   local value="$1"

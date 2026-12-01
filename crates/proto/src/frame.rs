@@ -17,6 +17,8 @@ pub enum FrameKind {
     Clipboard,
     /// 音频：交错 s16le PCM。帧头 width = 采样率，height = 声道数。
     Audio,
+    /// 助手私有 stdout 状态帧。body 为一个 StatusReport 数值，宽高为零。
+    Status,
 }
 
 impl FrameKind {
@@ -26,6 +28,7 @@ impl FrameKind {
             Self::Cursor => 1,
             Self::Clipboard => 2,
             Self::Audio => 3,
+            Self::Status => 4,
         }
     }
 
@@ -35,6 +38,7 @@ impl FrameKind {
             1 => Some(Self::Cursor),
             2 => Some(Self::Clipboard),
             3 => Some(Self::Audio),
+            4 => Some(Self::Status),
             _ => None,
         }
     }
@@ -122,6 +126,34 @@ mod tests {
         let (decoded, payload) = FrameHeader::decode(&buf).expect("解析失败");
         assert_eq!(decoded, header);
         assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn status_frame_kind_roundtrip() {
+        assert_eq!(FrameKind::Status.to_wire(), 4);
+        assert_eq!(FrameKind::from_wire(4), Some(FrameKind::Status));
+        assert_eq!(FrameKind::from_wire(5), None);
+        let header = FrameHeader {
+            kind: FrameKind::Status,
+            frame_id: 0,
+            capture_ts_us: 0,
+            width: 0,
+            height: 0,
+            keyframe: false,
+        };
+        for status in [
+            crate::StatusReport::Ok,
+            crate::StatusReport::MissingScreenCapturePermission,
+            crate::StatusReport::MissingAccessibilityPermission,
+            crate::StatusReport::WaitingForScreenApproval,
+        ] {
+            let mut buf = header.encode();
+            buf.push(status.to_wire());
+            let (decoded, payload) = FrameHeader::decode(&buf).unwrap();
+            assert_eq!(decoded, header);
+            assert_eq!(payload, [status.to_wire()]);
+            assert_eq!(crate::StatusReport::from_wire(payload[0]), Some(status));
+        }
     }
 
     #[test]

@@ -12,16 +12,21 @@
 use anyhow::{anyhow, bail, Context, Result};
 use keymap::ModifierPreset;
 use proto::{
-    FrameHeader, InputEvent, Message, MouseButton, StatusReport, Welcome, PROTOCOL_VERSION,
+    FrameHeader, FrameKind, InputEvent, Message, MouseButton, StatusReport, Welcome,
+    PROTOCOL_VERSION,
 };
+use std::collections::BTreeSet;
 use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use tokio::sync::watch;
 use transport::{Identity, Session};
 
 const DEFAULT_PORT: u16 = 40443;
+/// 客户端连上后必须在此时间内发出 Hello，否则释放控制租约。
+const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 struct Options {
     dir: PathBuf,
@@ -97,6 +102,118 @@ struct HelperHandle {
     frames: watch::Receiver<Option<Arc<Vec<u8>>>>,
     clips: tokio::sync::broadcast::Sender<String>,
     audio: tokio::sync::broadcast::Sender<Arc<Vec<u8>>>,
+    status: watch::Receiver<StatusReport>,
+}
+
+/// 忙时拒绝新控制会话；持有者退出/取消/展开 panic 时自动释放。
+struct ControlLease(Arc<AtomicBool>);
+
+impl ControlLease {
+    fn try_acquire(busy: &Arc<AtomicBool>) -> Option<Self> {
+        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(busy.clone()))
+    }
+}
+
+impl Drop for ControlLease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// 只记录本控制会话已发送的 Mac 键码和左/右/中键。
+/// Drop 先将全部抬起命令放进助手 FIFO，最后才由字段 Drop 交还控制权。
+struct HeldState {
+    commands: std_mpsc::Sender<String>,
+    keys: BTreeSet<u16>,
+    buttons: BTreeSet<u8>,
+    _lease: ControlLease,
+}
+
+impl HeldState {
+    fn new(commands: std_mpsc::Sender<String>, lease: ControlLease) -> Self {
+        Self {
+            commands,
+            keys: BTreeSet::new(),
+            buttons: BTreeSet::new(),
+            _lease: lease,
+        }
+    }
+
+    fn key(&mut self, code: u16, pressed: bool) -> Result<()> {
+        if !pressed && !self.keys.contains(&code) {
+            return Ok(());
+        }
+        self.commands
+            .send(format!("vk {code} {}", u8::from(pressed)))?;
+        if pressed {
+            self.keys.insert(code);
+        } else {
+            self.keys.remove(&code);
+        }
+        Ok(())
+    }
+
+    fn button(&mut self, button: MouseButton, pressed: bool) -> Result<()> {
+        let command = match button_command(button.to_wire()) {
+            Some(command) => command,
+            None => return Ok(()), // 不支持 Back/Forward。
+        };
+        let code = button.to_wire();
+        if !pressed && !self.buttons.contains(&code) {
+            return Ok(());
+        }
+        self.commands
+            .send(format!("{command} {}", u8::from(pressed)))?;
+        if pressed {
+            self.buttons.insert(code);
+        } else {
+            self.buttons.remove(&code);
+        }
+        Ok(())
+    }
+}
+
+fn button_command(code: u8) -> Option<&'static str> {
+    match code {
+        0 => Some("click"),
+        1 => Some("rclick"),
+        2 => Some("mclick"),
+        _ => None,
+    }
+}
+
+impl Drop for HeldState {
+    fn drop(&mut self) {
+        for code in &self.keys {
+            let _ = self.commands.send(format!("vk {code} 0"));
+        }
+        for code in &self.buttons {
+            if let Some(command) = button_command(*code) {
+                let _ = self.commands.send(format!("{command} 0"));
+            }
+        }
+    }
+}
+
+fn decode_helper_status(header: &FrameHeader, payload: &[u8]) -> Result<StatusReport> {
+    if header.kind != FrameKind::Status || header.width != 0 || header.height != 0 {
+        bail!("助手状态帧头异常");
+    }
+    match payload {
+        [value] => StatusReport::from_wire(*value).context("助手状态数值异常"),
+        _ => bail!("助手状态帧 body 必须恰好一个字节"),
+    }
+}
+
+fn video_dimensions(data: &[u8]) -> Option<(u16, u16)> {
+    let (header, payload) = FrameHeader::decode(data).ok()?;
+    (header.kind == FrameKind::Video
+        && header.width > 0
+        && header.height > 0
+        && !payload.is_empty())
+    .then_some((header.width, header.height))
 }
 
 impl Helper {
@@ -132,6 +249,7 @@ impl Helper {
 
         // 视频帧只保留最新一帧；剪贴板帧走独立广播通道，避免被视频帧覆盖
         let (frame_tx, frame_rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
+        let (status_tx, status_rx) = watch::channel(StatusReport::WaitingForScreenApproval);
         let (clip_tx, _) = tokio::sync::broadcast::channel::<String>(32);
         let clip_tx_thread = clip_tx.clone();
         // 音频块每 10ms 左右一个，客户端慢时旧块直接被广播通道丢弃，不会无限堆积
@@ -155,18 +273,46 @@ impl Helper {
                     eprintln!("帧数据不完整");
                     break;
                 }
-                match proto::FrameHeader::decode(&buf) {
-                    Ok((header, payload)) if header.kind == proto::FrameKind::Clipboard => {
-                        if let Ok(text) = String::from_utf8(payload.to_vec()) {
-                            eprintln!("[clip] 收到助手剪贴板 {} 字符", text.chars().count());
-                            let _ = clip_tx_thread.send(text);
+                match FrameHeader::decode(&buf) {
+                    Ok((header, payload)) => match header.kind {
+                        FrameKind::Clipboard => {
+                            if let Ok(text) = String::from_utf8(payload.to_vec()) {
+                                eprintln!("[clip] 收到助手剪贴板 {} 字符", text.chars().count());
+                                let _ = clip_tx_thread.send(text);
+                            }
                         }
-                    }
-                    Ok((header, _)) if header.kind == proto::FrameKind::Audio => {
-                        let _ = audio_tx_thread.send(Arc::new(buf));
-                    }
-                    _ => {
-                        let _ = frame_tx.send(Some(Arc::new(buf)));
+                        FrameKind::Audio => {
+                            let _ = audio_tx_thread.send(Arc::new(buf));
+                        }
+                        FrameKind::Status => match decode_helper_status(&header, payload) {
+                            Ok(status) => {
+                                status_tx.send_if_modified(|current| {
+                                    if *current == status {
+                                        false
+                                    } else {
+                                        *current = status;
+                                        true
+                                    }
+                                });
+                            }
+                            Err(error) => {
+                                eprintln!("助手状态帧异常：{error:#}");
+                                break;
+                            }
+                        },
+                        FrameKind::Video => {
+                            if video_dimensions(&buf).is_some() {
+                                let _ = frame_tx.send(Some(Arc::new(buf)));
+                            } else {
+                                eprintln!("助手视频帧无有效尺寸或数据");
+                                break;
+                            }
+                        }
+                        FrameKind::Cursor => {} // MVP 使用客户端本地箭头。
+                    },
+                    Err(error) => {
+                        eprintln!("助手帧头异常：{error}");
+                        break;
                     }
                 }
             }
@@ -189,6 +335,7 @@ impl Helper {
                 frames: frame_rx,
                 clips: clip_tx,
                 audio: audio_tx,
+                status: status_rx,
             },
         })
     }
@@ -247,6 +394,7 @@ async fn main() -> Result<()> {
     let bind: std::net::SocketAddr = format!("0.0.0.0:{}", options.port).parse()?;
     let endpoint = transport::server_endpoint(&identity, allowed, bind)?;
     eprintln!("监听 {bind}");
+    let busy = Arc::new(AtomicBool::new(false));
 
     loop {
         let session = match transport::accept(&endpoint).await {
@@ -256,14 +404,20 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
+        let Some(lease) = ControlLease::try_acquire(&busy) else {
+            eprintln!("拒绝新控制连接（已有会话）：{}", session.peer_addr());
+            session.close("busy: another control session is active");
+            continue;
+        };
         eprintln!("客户端已连接：{}", session.peer_addr());
         helper.request_keyframe();
-        // 每个会话独立任务：旧连接异常断开时不会阻塞新连接
         let handle = helper.handle();
+        // 在 spawn 前创建，任务尚未轮询就取消也能释放控制权。
+        let held = HeldState::new(handle.commands.clone(), lease);
         let width = options.width;
         let height = options.height;
         tokio::spawn(async move {
-            if let Err(error) = handle_session(session, handle, width, height).await {
+            if let Err(error) = handle_session(session, handle, width, height, held).await {
                 eprintln!("会话结束：{error:#}");
             }
         });
@@ -275,20 +429,33 @@ async fn handle_session(
     helper: HelperHandle,
     width: u16,
     height: u16,
+    mut held: HeldState,
 ) -> Result<()> {
+    let mut statuses = helper.status.clone();
     eprintln!("[session] 等待 Hello");
-    let hello = match session.recv_control().await? {
+    // 租约在 accept 后就已持有；不发 Hello 的连接不能无限占住唯一的控制会话。
+    let hello = match tokio::time::timeout(HELLO_TIMEOUT, session.recv_control())
+        .await
+        .context("等待 Hello 超时")??
+    {
         Message::Hello(hello) => hello,
         other => bail!("期望 Hello，收到 {other:?}"),
     };
     eprintln!("[session] 收到 Hello 版本 {}", hello.protocol_version);
     let preset = ModifierPreset::from_wire(hello.preset).unwrap_or_default();
+    let cached = helper.frames.borrow().clone();
+    let (width, height) = cached
+        .as_ref()
+        .and_then(|data| video_dimensions(data))
+        .unwrap_or((width, height));
+    // 在发送 Welcome 前标记当前版本；期间状态变化仍会由 changed() 补发。
+    let status = *statuses.borrow_and_update();
     if !hello.is_compatible() {
         session
             .send_control(&Message::Welcome(Welcome {
                 protocol_version: PROTOCOL_VERSION,
                 supports_444: false,
-                status: StatusReport::Ok,
+                status,
                 screen_width: width,
                 screen_height: height,
                 agent_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -305,7 +472,7 @@ async fn handle_session(
         .send_control(&Message::Welcome(Welcome {
             protocol_version: PROTOCOL_VERSION,
             supports_444: false,
-            status: StatusReport::Ok,
+            status,
             screen_width: width,
             screen_height: height,
             agent_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -328,6 +495,11 @@ async fn handle_session(
 
     loop {
         tokio::select! {
+            changed = statuses.changed() => {
+                changed.context("助手状态通道已关闭")?;
+                let status = *statuses.borrow_and_update();
+                control.send_control(&Message::Status(status)).await?;
+            }
             changed = frames.changed() => {
                 if changed.is_err() {
                     break;
@@ -367,7 +539,7 @@ async fn handle_session(
             message = control.recv_control() => {
                 let message = message?;
                 match message {
-                    Message::Input(event) => apply_input(event, preset, &helper),
+                    Message::Input(event) => apply_input(event, preset, &mut held)?,
                     Message::Clipboard(clip) => {
                         eprintln!("收到剪贴板：{} 字节", clip.data.len());
                         if matches!(clip.format, proto::ClipFormat::Utf8) {
@@ -406,7 +578,7 @@ async fn handle_session(
     Ok(())
 }
 
-fn apply_input(event: InputEvent, preset: ModifierPreset, helper: &HelperHandle) {
+fn apply_input(event: InputEvent, preset: ModifierPreset, held: &mut HeldState) -> Result<()> {
     match event {
         InputEvent::Key {
             code,
@@ -415,32 +587,19 @@ fn apply_input(event: InputEvent, preset: ModifierPreset, helper: &HelperHandle)
         } => {
             let scan = keymap::ScanCode { code, extended };
             match keymap::map_scan_code(scan, preset) {
-                Some(mac_code) => {
-                    let press = if pressed { 1 } else { 0 };
-                    let _ = helper.commands.send(format!("vk {mac_code} {press}"));
-                }
+                Some(mac_code) => held.key(mac_code, pressed)?,
                 None => eprintln!("未映射的扫描码 0x{code:02X} extended={extended}"),
             }
         }
         InputEvent::MouseMove { x, y } => {
-            let _ = helper.commands.send(format!("move {x} {y}"));
+            held.commands.send(format!("move {x} {y}"))?;
         }
-        InputEvent::MouseButton { button, pressed } => {
-            let press = if pressed { 1 } else { 0 };
-            match button {
-                MouseButton::Left => {
-                    let _ = helper.commands.send(format!("click {press}"));
-                }
-                MouseButton::Right => {
-                    let _ = helper.commands.send(format!("rclick {press}"));
-                }
-                _ => {}
-            }
-        }
+        InputEvent::MouseButton { button, pressed } => held.button(button, pressed)?,
         InputEvent::Wheel { dx, dy } => {
-            let _ = helper.commands.send(format!("wheel {dx} {dy}"));
+            held.commands.send(format!("wheel {dx} {dy}"))?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -455,6 +614,198 @@ mod tests {
                 .chain(extra.iter().copied())
                 .map(str::to_owned),
         )
+    }
+
+    fn held_state() -> (HeldState, std_mpsc::Receiver<String>, Arc<AtomicBool>) {
+        let (commands, received) = std_mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let lease = ControlLease::try_acquire(&busy).unwrap();
+        (HeldState::new(commands, lease), received, busy)
+    }
+
+    #[test]
+    fn busy_lease_rejects_second_controller_and_recovers() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let first = ControlLease::try_acquire(&busy).unwrap();
+        assert!(ControlLease::try_acquire(&busy).is_none());
+        drop(first);
+        let second = ControlLease::try_acquire(&busy).unwrap();
+        assert!(busy.load(Ordering::Acquire));
+        drop(second);
+        assert!(!busy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn held_drop_releases_only_remaining_keys_and_supported_buttons() {
+        let (mut held, received, busy) = held_state();
+        held.key(55, true).unwrap();
+        held.key(55, true).unwrap(); // 重复按下只需清理一次。
+        held.key(8, true).unwrap();
+        held.key(8, false).unwrap();
+        held.key(9, false).unwrap(); // 未由本会话按下，不注入抬起。
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            held.button(button, true).unwrap();
+        }
+        held.button(MouseButton::Back, true).unwrap();
+        held.button(MouseButton::Forward, true).unwrap();
+        held.button(MouseButton::Right, false).unwrap();
+        assert!(ControlLease::try_acquire(&busy).is_none());
+        let commands = held.commands.clone();
+        drop(held);
+        // 交还控制权时，旧会话清理已全部进入同一 FIFO，新按下只能排在其后。
+        let next = ControlLease::try_acquire(&busy).unwrap();
+        let mut next_held = HeldState::new(commands, next);
+        next_held.key(8, true).unwrap();
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            [
+                "vk 55 1", "vk 55 1", "vk 8 1", "vk 8 0", "click 1", "rclick 1", "mclick 1",
+                "rclick 0", "vk 55 0", "click 0", "mclick 0", "vk 8 1",
+            ]
+        );
+        drop(next_held);
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), ["vk 8 0"]);
+    }
+
+    #[test]
+    fn mapped_input_tracks_mac_keycode() {
+        let (mut held, received, _) = held_state();
+        apply_input(
+            InputEvent::Key {
+                code: 0x1D,
+                extended: false,
+                pressed: true,
+            },
+            ModifierPreset::WindowsStyle,
+            &mut held,
+        )
+        .unwrap();
+        assert_eq!(held.keys, BTreeSet::from([55])); // Windows Ctrl -> Mac Cmd。
+        drop(held);
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            ["vk 55 1", "vk 55 0"]
+        );
+    }
+
+    #[test]
+    fn held_state_cleans_up_on_error_and_panic() {
+        let (mut held, received, busy) = held_state();
+        let result: Result<()> = (move || {
+            held.key(8, true)?;
+            bail!("模拟会话错误")
+        })();
+        assert!(result.is_err());
+        assert!(!busy.load(Ordering::Acquire));
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            ["vk 8 1", "vk 8 0"]
+        );
+
+        let (mut held, received, busy) = held_state();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            held.button(MouseButton::Middle, true).unwrap();
+            panic!("模拟会话 panic");
+        }));
+        assert!(result.is_err());
+        assert!(!busy.load(Ordering::Acquire));
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            ["mclick 1", "mclick 0"]
+        );
+    }
+
+    #[tokio::test]
+    async fn held_state_cleans_up_when_task_is_cancelled() {
+        let (mut held, received, busy) = held_state();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let notify = ready.clone();
+        let task = tokio::spawn(async move {
+            held.key(55, true).unwrap();
+            held.button(MouseButton::Left, true).unwrap();
+            notify.notify_one();
+            std::future::pending::<()>().await;
+            drop(held);
+        });
+        ready.notified().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!busy.load(Ordering::Acquire));
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            ["vk 55 1", "click 1", "vk 55 0", "click 0"]
+        );
+    }
+
+    #[test]
+    fn held_state_cleans_up_when_unpolled_future_is_dropped() {
+        let (held, received, busy) = held_state();
+        let future = async move { drop(held) };
+        assert!(busy.load(Ordering::Acquire));
+        drop(future);
+        assert!(!busy.load(Ordering::Acquire));
+        assert!(received.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn helper_status_requires_one_known_value_and_zero_dimensions() {
+        let mut header = FrameHeader {
+            kind: FrameKind::Status,
+            frame_id: 0,
+            capture_ts_us: 0,
+            width: 0,
+            height: 0,
+            keyframe: false,
+        };
+        for status in [
+            StatusReport::Ok,
+            StatusReport::MissingScreenCapturePermission,
+            StatusReport::MissingAccessibilityPermission,
+            StatusReport::WaitingForScreenApproval,
+        ] {
+            assert_eq!(
+                decode_helper_status(&header, &[status.to_wire()]).unwrap(),
+                status
+            );
+        }
+        for payload in [vec![], vec![0, 1], vec![255]] {
+            assert!(decode_helper_status(&header, &payload).is_err());
+        }
+        header.width = 1;
+        assert!(decode_helper_status(&header, &[0]).is_err());
+        header.width = 0;
+        header.height = 1;
+        assert!(decode_helper_status(&header, &[0]).is_err());
+        header.height = 0;
+        header.kind = FrameKind::Video;
+        assert!(decode_helper_status(&header, &[0]).is_err());
+    }
+
+    #[test]
+    fn welcome_dimensions_accept_only_valid_video() {
+        let mut header = FrameHeader {
+            kind: FrameKind::Video,
+            frame_id: 1,
+            capture_ts_us: 0,
+            width: 2560,
+            height: 1440,
+            keyframe: true,
+        };
+        let packet = |header: &FrameHeader| {
+            let mut data = header.encode();
+            data.push(0);
+            data
+        };
+        assert_eq!(video_dimensions(&packet(&header)), Some((2560, 1440)));
+        assert_eq!(video_dimensions(&header.encode()), None);
+        header.kind = FrameKind::Audio;
+        assert_eq!(video_dimensions(&packet(&header)), None);
+        header.kind = FrameKind::Status;
+        assert_eq!(video_dimensions(&packet(&header)), None);
+        header.kind = FrameKind::Video;
+        header.width = 0;
+        assert_eq!(video_dimensions(&packet(&header)), None);
+        assert_eq!(video_dimensions(&[]), None);
     }
 
     #[test]
