@@ -1,15 +1,16 @@
 //! 控制通道消息。协议版本随字段变化递增，握手时双方比对。
 
 use crate::wire::{DecodeError, Reader, Writer};
+use std::fmt;
 
 /// 当前协议版本。字段含义变化时必须递增。
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// 单条控制消息的硬上限，防止异常长度耗尽内存。
 pub const MAX_MESSAGE_SIZE: usize = 8 * 1024 * 1024;
 
 /// 握手：客户端 → Mac 端。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Hello {
     pub protocol_version: u16,
     pub preset: u8,
@@ -17,11 +18,35 @@ pub struct Hello {
     pub request_width: u16,
     pub request_height: u16,
     pub client_name: String,
+    /// 明文密码。Mac 端开启密码认证时校验；白名单模式忽略。
+    pub password: String,
 }
 
 impl Hello {
     pub fn is_compatible(&self) -> bool {
         self.protocol_version == PROTOCOL_VERSION
+    }
+}
+
+/// 手写 Debug，避免密码被日志或错误信息带出去。
+impl fmt::Debug for Hello {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hello")
+            .field("protocol_version", &self.protocol_version)
+            .field("preset", &self.preset)
+            .field("supports_444", &self.supports_444)
+            .field("request_width", &self.request_width)
+            .field("request_height", &self.request_height)
+            .field("client_name", &self.client_name)
+            .field(
+                "password",
+                &if self.password.is_empty() {
+                    ""
+                } else {
+                    "<已隐藏>"
+                },
+            )
+            .finish()
     }
 }
 
@@ -83,6 +108,8 @@ pub enum StatusReport {
     ScreenLocked,
     /// 客户端根据探测推断：机器在线但远程服务未运行（例如停在登录窗口）。
     AgentNotRunning,
+    /// 密码错误。
+    WrongPassword,
 }
 
 impl StatusReport {
@@ -94,6 +121,7 @@ impl StatusReport {
             Self::WaitingForScreenApproval => 3,
             Self::ScreenLocked => 4,
             Self::AgentNotRunning => 5,
+            Self::WrongPassword => 6,
         }
     }
 
@@ -105,6 +133,7 @@ impl StatusReport {
             3 => Some(Self::WaitingForScreenApproval),
             4 => Some(Self::ScreenLocked),
             5 => Some(Self::AgentNotRunning),
+            6 => Some(Self::WrongPassword),
             _ => None,
         }
     }
@@ -118,6 +147,7 @@ impl StatusReport {
             Self::WaitingForScreenApproval => "等待 Mac 端确认录屏授权",
             Self::ScreenLocked => "Mac 屏幕已锁定",
             Self::AgentNotRunning => "机器在线，但远程服务未运行（可能停在登录窗口）",
+            Self::WrongPassword => "密码错误",
         }
     }
 }
@@ -277,6 +307,7 @@ impl Message {
                 w.put_u16(hello.request_width);
                 w.put_u16(hello.request_height);
                 w.put_str(&hello.client_name);
+                w.put_str(&hello.password);
             }
             Self::Welcome(welcome) => {
                 w.put_u8(TAG_WELCOME);
@@ -374,6 +405,7 @@ impl Message {
                 request_width: r.get_u16()?,
                 request_height: r.get_u16()?,
                 client_name: r.get_str()?.to_owned(),
+                password: r.get_str()?.to_owned(),
             }),
             TAG_WELCOME => Self::Welcome(Welcome {
                 protocol_version: r.get_u16()?,
@@ -462,6 +494,20 @@ mod tests {
             request_width: 2560,
             request_height: 1440,
             client_name: "win-client".to_owned(),
+            password: "correct horse battery staple".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn hello_with_password_roundtrip() {
+        roundtrip(Message::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            preset: 0,
+            supports_444: false,
+            request_width: 1920,
+            request_height: 1080,
+            client_name: "win-client".to_owned(),
+            password: "密码 with spaces 🔑".to_owned(),
         }));
     }
 
@@ -480,6 +526,19 @@ mod tests {
             status: StatusReport::Ok,
             screen_width: 3024,
             screen_height: 1964,
+            agent_version: "0.1.0".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn wrong_password_roundtrip() {
+        roundtrip(Message::Status(StatusReport::WrongPassword));
+        roundtrip(Message::Welcome(Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            supports_444: false,
+            status: StatusReport::WrongPassword,
+            screen_width: 2560,
+            screen_height: 1440,
             agent_version: "0.1.0".to_owned(),
         }));
     }
@@ -525,6 +584,7 @@ mod tests {
             StatusReport::WaitingForScreenApproval,
             StatusReport::ScreenLocked,
             StatusReport::AgentNotRunning,
+            StatusReport::WrongPassword,
         ] {
             roundtrip(Message::Status(status));
         }
@@ -593,6 +653,7 @@ mod tests {
             request_width: 1920,
             request_height: 1080,
             client_name: "x".to_owned(),
+            password: String::new(),
         };
         assert!(!hello.is_compatible());
     }
@@ -613,6 +674,7 @@ mod tests {
             StatusReport::WaitingForScreenApproval,
             StatusReport::ScreenLocked,
             StatusReport::AgentNotRunning,
+            StatusReport::WrongPassword,
         ] {
             assert!(!status.describe().is_empty());
         }

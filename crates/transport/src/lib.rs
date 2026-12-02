@@ -16,6 +16,7 @@ pub use verify::{AllowListClientVerifier, PinnedServerVerifier};
 
 use anyhow::{anyhow, Context, Result};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use rustls::pki_types::CertificateDer;
 use std::net::SocketAddr;
 use std::sync::{Arc, Once};
 use std::time::Duration;
@@ -56,9 +57,26 @@ pub fn server_endpoint(
     allowed_clients: Vec<Fingerprint>,
     bind: SocketAddr,
 ) -> Result<quinn::Endpoint> {
+    server_endpoint_with(
+        identity,
+        Arc::new(AllowListClientVerifier::new(allowed_clients)),
+        bind,
+    )
+}
+
+/// Mac 端：监听端口，TLS 不要求客户端证书。认证改由 `Hello.password` 承担。
+pub fn server_endpoint_open(identity: &Identity, bind: SocketAddr) -> Result<quinn::Endpoint> {
+    server_endpoint_with(identity, Arc::new(verify::OpenClientVerifier), bind)
+}
+
+fn server_endpoint_with(
+    identity: &Identity,
+    verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    bind: SocketAddr,
+) -> Result<quinn::Endpoint> {
     init_crypto();
     let mut tls = rustls::ServerConfig::builder()
-        .with_client_cert_verifier(Arc::new(AllowListClientVerifier::new(allowed_clients)))
+        .with_client_cert_verifier(verifier)
         .with_single_cert(vec![identity.cert().clone()], identity.key())
         .context("构造服务端 TLS 配置失败")?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
@@ -102,6 +120,47 @@ pub async fn connect(
         .map_err(|error| anyhow!("与 {addr} 握手失败：{error}"))?;
     let (send, recv) = conn.open_bi().await.context("打开控制通道失败")?;
     Ok(Session::new(conn, send, recv))
+}
+
+/// 客户端首次连接/密码认证：接受任意服务器证书，握手后返回对端指纹。
+///
+/// 调用方负责把返回的指纹与已记录的指纹比对（TOFU），或交给用户确认。
+pub async fn connect_tofu(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+    identity: &Identity,
+) -> Result<(Session, Fingerprint)> {
+    init_crypto();
+    let mut tls = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verify::AcceptAnyServerVerifier))
+        .with_client_auth_cert(vec![identity.cert().clone()], identity.key())
+        .context("构造 TOFU 客户端 TLS 配置失败")?;
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+
+    let crypto = QuicClientConfig::try_from(tls).context("QUIC 客户端配置失败")?;
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(transport_config());
+
+    let conn = endpoint
+        .connect_with(config, addr, "remote-agent")
+        .with_context(|| format!("连接 {addr} 失败"))?
+        .await
+        .map_err(|error| anyhow!("与 {addr} 握手失败：{error}"))?;
+
+    let peer = conn
+        .peer_identity()
+        .ok_or_else(|| anyhow!("服务器未出示证书，无法记录指纹"))?;
+    let certs = peer
+        .downcast::<Vec<CertificateDer<'static>>>()
+        .map_err(|_| anyhow!("服务器证书类型异常"))?;
+    let leaf = certs
+        .first()
+        .ok_or_else(|| anyhow!("服务器证书链为空，无法记录指纹"))?;
+    let fingerprint = Fingerprint::of_cert(leaf);
+
+    let (send, recv) = conn.open_bi().await.context("打开控制通道失败")?;
+    Ok((Session::new(conn, send, recv), fingerprint))
 }
 
 /// Mac 端接受一个连接，并等客户端打开控制通道。
@@ -186,6 +245,7 @@ mod tests {
                 request_width: 2560,
                 request_height: 1440,
                 client_name: "win-client".to_owned(),
+                password: String::new(),
             }))
             .await
             .expect("发送 Hello 失败");
@@ -213,6 +273,67 @@ mod tests {
 
         let first = server.await.expect("服务端任务失败");
         assert_eq!(first.frame_id, 1);
+    }
+
+    #[tokio::test]
+    async fn tofu_connects_to_open_endpoint_and_reports_fingerprint() {
+        let server_id = Identity::generate("mac-agent").expect("生成服务端身份失败");
+        let client_id = Identity::generate("win-client").expect("生成客户端身份失败");
+
+        // 不提供任何白名单：open 端点仍应接受连接。
+        let endpoint = server_endpoint_open(&server_id, "127.0.0.1:0".parse().expect("地址非法"))
+            .expect("启动服务端失败");
+        let addr = endpoint.local_addr().expect("取本地地址失败");
+
+        let server = tokio::spawn(async move {
+            let mut session = accept(&endpoint).await.expect("服务端接受连接失败");
+            match session.recv_control().await.expect("服务端收 Hello 失败") {
+                Message::Hello(hello) => assert_eq!(hello.password, "secret"),
+                other => panic!("期望 Hello，实际 {other:?}"),
+            }
+            session
+                .send_control(&Message::Welcome(Welcome {
+                    protocol_version: PROTOCOL_VERSION,
+                    supports_444: false,
+                    status: StatusReport::Ok,
+                    screen_width: 1920,
+                    screen_height: 1080,
+                    agent_version: "0.1.0".to_owned(),
+                }))
+                .await
+                .expect("服务端发 Welcome 失败");
+            let goodbye = session.recv_control().await.expect("服务端收 Goodbye 失败");
+            assert!(matches!(goodbye, Message::Goodbye));
+        });
+
+        let client_endpoint = client_endpoint().expect("创建客户端端点失败");
+        let (mut session, fingerprint) = connect_tofu(&client_endpoint, addr, &client_id)
+            .await
+            .expect("TOFU 连接失败");
+        assert_eq!(fingerprint, server_id.fingerprint(), "应返回服务器证书指纹");
+
+        session
+            .send_control(&Message::Hello(Hello {
+                protocol_version: PROTOCOL_VERSION,
+                preset: 0,
+                supports_444: false,
+                request_width: 1920,
+                request_height: 1080,
+                client_name: "win-client".to_owned(),
+                password: "secret".to_owned(),
+            }))
+            .await
+            .expect("发送 Hello 失败");
+        match session.recv_control().await.expect("收 Welcome 失败") {
+            Message::Welcome(welcome) => assert_eq!(welcome.status, StatusReport::Ok),
+            other => panic!("期望 Welcome，实际 {other:?}"),
+        }
+        session
+            .send_control(&Message::Goodbye)
+            .await
+            .expect("发送 Goodbye 失败");
+
+        server.await.expect("服务端任务失败");
     }
 
     #[tokio::test]

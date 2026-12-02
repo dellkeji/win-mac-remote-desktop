@@ -66,10 +66,22 @@ impl fmt::Debug for Fingerprint {
 }
 
 /// 本端身份：自签证书 + 私钥。
+///
+/// 私钥类型本身不实现 Clone，这里按 DER 重新构造一份，供多个连接线程各自持有。
 pub struct Identity {
     cert: CertificateDer<'static>,
     key: PrivatePkcs8KeyDer<'static>,
     fingerprint: Fingerprint,
+}
+
+impl Clone for Identity {
+    fn clone(&self) -> Self {
+        Self {
+            cert: self.cert.clone(),
+            key: PrivatePkcs8KeyDer::from(self.key.secret_pkcs8_der().to_vec()),
+            fingerprint: self.fingerprint,
+        }
+    }
 }
 
 impl Identity {

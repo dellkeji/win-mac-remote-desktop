@@ -1,0 +1,603 @@
+//! 网络线程：连接、重连、收发视频帧与输入。
+//!
+//! 与界面线程通过通道通信；连接代际（generation）用于丢弃上一代的迟到数据。
+
+use anyhow::{bail, Context, Result};
+use proto::{FrameHeader, Hello, InputEvent, Message, MouseButton, StatusReport, PROTOCOL_VERSION};
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+use transport::{Fingerprint, Identity};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+const SEND_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// 一次连接的参数。
+#[derive(Clone)]
+pub struct ConnectSpec {
+    pub addr: SocketAddr,
+    /// 已知的服务器指纹；为空表示首次连接（TOFU）。
+    pub fingerprint: Option<Fingerprint>,
+    pub password: String,
+    pub bitrate_kbps: u32,
+}
+
+/// 客户端持有的连接状态，供界面快速判断是否可发送输入。
+pub struct ConnectionState {
+    pub generation: AtomicU64,
+    pub status: AtomicU8,
+    pub display: AtomicU8,
+}
+
+impl ConnectionState {
+    pub fn new(display: u8) -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            status: AtomicU8::new(255),
+            display: AtomicU8::new(display),
+        }
+    }
+
+    pub fn ready(&self, generation: u64) -> bool {
+        same_session(generation, self.generation.load(Ordering::Acquire))
+            && self.status.load(Ordering::Acquire) == StatusReport::Ok.to_wire()
+    }
+}
+
+pub fn same_session(message_generation: u64, connection_generation: u64) -> bool {
+    message_generation != 0 && message_generation == connection_generation
+}
+
+/// 界面 → 网络：一条要发送的消息，带代际。
+pub struct Outgoing {
+    pub generation: u64,
+    pub message: Message,
+}
+
+/// 网络 → 界面：一帧视频。
+pub struct ReceivedFrame {
+    pub generation: u64,
+    pub header: FrameHeader,
+    pub payload: Vec<u8>,
+}
+
+/// 网络 → 界面：状态变化。
+pub enum NetEvent {
+    Connecting,
+    Connected {
+        generation: u64,
+    },
+    Status {
+        generation: u64,
+        status: StatusReport,
+    },
+    Disconnected(String),
+    Clipboard {
+        generation: u64,
+        text: String,
+    },
+    /// 首次连接时学到并信任的服务器指纹。
+    Fingerprint(String),
+    /// 密码错误：不再自动重连，交回界面重新输入。
+    AuthFailed(String),
+}
+
+/// 已经发给远端的按下状态：断开时要全部抬起。
+#[derive(Default)]
+pub struct SentInputs {
+    scans: BTreeSet<(u8, bool)>,
+    buttons: [bool; 3],
+}
+
+const MOUSE_BUTTONS: [MouseButton; 3] =
+    [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
+
+/// 界面层也要用同样的顺序发按键事件。
+pub fn mouse_button(index: usize) -> Option<MouseButton> {
+    MOUSE_BUTTONS.get(index).copied()
+}
+
+impl SentInputs {
+    pub fn record(&mut self, event: InputEvent) {
+        match event {
+            InputEvent::Key {
+                code,
+                extended,
+                pressed,
+            } => {
+                if pressed {
+                    self.scans.insert((code, extended));
+                } else {
+                    self.scans.remove(&(code, extended));
+                }
+            }
+            InputEvent::MouseButton { button, pressed } => {
+                if let Some(index) = MOUSE_BUTTONS.iter().position(|value| *value == button) {
+                    self.buttons[index] = pressed;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn holds_scan(&self, code: u8, extended: bool) -> bool {
+        self.scans.contains(&(code, extended))
+    }
+
+    pub fn holds_button(&self, index: usize) -> bool {
+        self.buttons.get(index).copied().unwrap_or(false)
+    }
+
+    /// 当前记着的按下键，用于断开前逐个抬起。
+    pub fn pending_scans(&self) -> Vec<(u8, bool)> {
+        self.scans.iter().copied().collect()
+    }
+
+    pub fn clear_button(&mut self, index: usize) {
+        if let Some(slot) = self.buttons.get_mut(index) {
+            *slot = false;
+        }
+    }
+
+    fn releases(&mut self) -> Vec<InputEvent> {
+        let mut releases: Vec<_> = std::mem::take(&mut self.scans)
+            .into_iter()
+            .map(|(code, extended)| InputEvent::Key {
+                code,
+                extended,
+                pressed: false,
+            })
+            .collect();
+        for (index, pressed) in self.buttons.iter_mut().enumerate() {
+            if std::mem::take(pressed) {
+                releases.push(InputEvent::MouseButton {
+                    button: MOUSE_BUTTONS[index],
+                    pressed: false,
+                });
+            }
+        }
+        releases
+    }
+}
+
+fn is_release(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Input(
+            InputEvent::Key { pressed: false, .. } | InputEvent::MouseButton { pressed: false, .. }
+        )
+    )
+}
+
+fn accepts_outgoing(outgoing: &Outgoing, generation: u64, status: StatusReport) -> bool {
+    same_session(outgoing.generation, generation)
+        && (!matches!(outgoing.message, Message::Input(_) | Message::Clipboard(_))
+            || status == StatusReport::Ok
+            || is_release(&outgoing.message))
+}
+
+fn is_unknown_frame_kind(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<proto::DecodeError>(),
+        Some(proto::DecodeError::BadEnum("FrameKind", _))
+    )
+}
+
+pub fn reconnect_backoff(failures: u32) -> Duration {
+    Duration::from_secs((1u64 << failures.min(4)).min(10))
+}
+
+async fn send_control(
+    sender: &mut transport::session::ControlSender,
+    message: &Message,
+) -> Result<()> {
+    tokio::time::timeout(SEND_TIMEOUT, sender.send_control(message))
+        .await
+        .context("发送控制消息超时")?
+}
+
+/// 接收 future 拥有 receiver，跨 select! 的输入/帧分支保存它，不能取消半条 read_exact。
+async fn read_control(
+    mut receiver: transport::session::ControlReceiver,
+) -> (transport::session::ControlReceiver, Result<Message>) {
+    let result = receiver.recv_control().await;
+    (receiver, result)
+}
+
+async fn release_remote(
+    sender: &mut transport::session::ControlSender,
+    sent: &mut SentInputs,
+    goodbye: bool,
+) -> Result<()> {
+    let releases = sent.releases();
+    tokio::time::timeout(Duration::from_millis(500), async {
+        for event in releases {
+            sender.send_control(&Message::Input(event)).await?;
+        }
+        if goodbye {
+            sender.send_control(&Message::Goodbye).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("释放远端输入超时")?
+}
+
+/// 网络线程要用的通道与状态。
+pub struct NetworkIo {
+    pub frames: mpsc::Sender<ReceivedFrame>,
+    pub events: mpsc::Sender<NetEvent>,
+    pub input: tokio::sync::mpsc::UnboundedReceiver<Outgoing>,
+    pub shutdown: tokio::sync::oneshot::Receiver<()>,
+    pub state: Arc<ConnectionState>,
+    pub audio: Option<crate::audio::AudioSink>,
+}
+
+/// 在后台线程里跑网络循环。
+pub struct NetworkWorker {
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    done: mpsc::Receiver<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NetworkWorker {
+    pub fn spawn(spec: ConnectSpec, identity: Identity, io: NetworkIo) -> Self {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut io = io;
+        io.shutdown = shutdown_rx;
+        let events = io.events.clone();
+        let thread = std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("创建运行时失败")
+                .and_then(|runtime| runtime.block_on(run_network(spec, identity, io)));
+            if let Err(error) = result {
+                let _ = events.send(NetEvent::Disconnected(format!("网络线程停止：{error:#}")));
+            }
+            let _ = done_tx.send(());
+        });
+        Self {
+            shutdown: Some(shutdown_tx),
+            done: done_rx,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for NetworkWorker {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if self.done.recv_timeout(Duration::from_secs(3)).is_ok()
+            || self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.is_finished())
+        {
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        } else {
+            eprintln!("[net] 网络线程退出超时，已停止等待");
+        }
+    }
+}
+
+async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkIo) -> Result<()> {
+    let endpoint = transport::client_endpoint()?;
+    let mut next_generation = 0u64;
+    let mut failures = 0u32;
+    loop {
+        // 断线期间的输入和剪贴板一律扔掉，不能在下次 Welcome 后重新发送。
+        while io.input.try_recv().is_ok() {}
+        let _ = io.events.send(NetEvent::Connecting);
+        let handshake = async {
+            let (mut session, learned) = match spec.fingerprint {
+                Some(expected) => (
+                    transport::connect(&endpoint, spec.addr, expected, &identity).await?,
+                    None,
+                ),
+                None => {
+                    let (session, fingerprint) =
+                        transport::connect_tofu(&endpoint, spec.addr, &identity).await?;
+                    (session, Some(fingerprint))
+                }
+            };
+            session
+                .send_control(&Message::Hello(Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    preset: keymap::ModifierPreset::default().to_wire(),
+                    supports_444: false,
+                    request_width: 1920,
+                    request_height: 1080,
+                    client_name: "win-client".to_owned(),
+                    password: spec.password.clone(),
+                }))
+                .await?;
+            let welcome = match session.recv_control().await? {
+                Message::Welcome(welcome) => welcome,
+                other => {
+                    session.close("invalid welcome");
+                    bail!("Welcome 不兼容：{other:?}")
+                }
+            };
+            Ok::<_, anyhow::Error>((session, welcome, learned))
+        };
+        let connected = tokio::select! {
+            biased;
+            _ = &mut io.shutdown => break,
+            result = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake) => {
+                result.context("连接/Hello/Welcome 握手超时").and_then(|result| result)
+            }
+        };
+        let failure = match connected {
+            Err(error) => format!("连接失败：{error:#}"),
+            Ok((session, welcome, learned)) => {
+                if welcome.status == StatusReport::WrongPassword {
+                    session.close("wrong password");
+                    let _ = io.events.send(NetEvent::AuthFailed("密码错误".to_owned()));
+                    return Ok(());
+                }
+                if !welcome.is_compatible() {
+                    session.close("incompatible");
+                    let _ = io.events.send(NetEvent::AuthFailed(
+                        "协议版本不兼容，请同时更新 Mac 端与客户端".to_owned(),
+                    ));
+                    return Ok(());
+                }
+                // 密码通过后才信任并记住服务器指纹，避免被错误的主机钉住。
+                if let Some(fingerprint) = learned {
+                    spec.fingerprint = Some(fingerprint);
+                    let _ = io.events.send(NetEvent::Fingerprint(fingerprint.to_hex()));
+                }
+                next_generation += 1;
+                let generation = next_generation;
+                let mut status = welcome.status;
+                while io.input.try_recv().is_ok() {}
+                if let Some(sink) = &io.audio {
+                    sink.reset();
+                }
+                let (connection, control) = session.split();
+                let (mut sender, receiver) = control.split_channels();
+                let setup = async {
+                    send_control(
+                        &mut sender,
+                        &Message::SetQuality(proto::QualitySettings {
+                            mode: proto::QualityMode::Text,
+                            max_fps: 30,
+                            max_bitrate_kbps: spec.bitrate_kbps,
+                        }),
+                    )
+                    .await?;
+                    send_control(
+                        &mut sender,
+                        &Message::SelectDisplay(io.state.display.load(Ordering::Acquire)),
+                    )
+                    .await
+                };
+                let setup_result = tokio::select! {
+                    biased;
+                    _ = &mut io.shutdown => {
+                        let _ = send_control(&mut sender, &Message::Goodbye).await;
+                        connection.close(0u32.into(), b"client exit");
+                        break;
+                    }
+                    result = setup => result,
+                };
+                if let Err(error) = setup_result {
+                    connection.close(0u32.into(), b"setup failed");
+                    format!("恢复会话设置失败：{error:#}")
+                } else {
+                    io.state.status.store(status.to_wire(), Ordering::Release);
+                    io.state.generation.store(generation, Ordering::Release);
+                    let _ = io.events.send(NetEvent::Connected { generation });
+                    let connected_at = Instant::now();
+                    let mut sent = SentInputs::default();
+                    let control_read = read_control(receiver);
+                    let receive_frame = || async {
+                        loop {
+                            match transport::recv_frame(&connection).await {
+                                Err(error) if is_unknown_frame_kind(&error) => continue,
+                                result => return result,
+                            }
+                        }
+                    };
+                    let frame_read = receive_frame();
+                    tokio::pin!(control_read, frame_read);
+                    let error = loop {
+                        tokio::select! {
+                            _ = &mut io.shutdown => {
+                                io.state.generation.store(0, Ordering::Release);
+                                let _ = release_remote(&mut sender, &mut sent, true).await;
+                                let _ = tokio::time::timeout(Duration::from_millis(200), connection.closed()).await;
+                                connection.close(0u32.into(), b"client exit");
+                                if let Some(sink) = &io.audio { sink.reset(); }
+                                return Ok(());
+                            }
+                            incoming = io.input.recv() => {
+                                let Some(outgoing) = incoming else {
+                                    io.state.generation.store(0, Ordering::Release);
+                                    let _ = release_remote(&mut sender, &mut sent, true).await;
+                                    let _ = tokio::time::timeout(Duration::from_millis(200), connection.closed()).await;
+                                    connection.close(0u32.into(), b"UI closed");
+                                    if let Some(sink) = &io.audio { sink.reset(); }
+                                    return Ok(());
+                                };
+                                if !accepts_outgoing(&outgoing, generation, status) { continue; }
+                                if let Err(error) = send_control(&mut sender, &outgoing.message).await {
+                                    break format!("发送失败：{error:#}");
+                                }
+                                if let Message::Input(event) = outgoing.message { sent.record(event); }
+                            }
+                            (receiver, result) = &mut control_read => {
+                                match result {
+                                    Ok(Message::Status(new_status)) => {
+                                        status = new_status;
+                                        io.state.status.store(status.to_wire(), Ordering::Release);
+                                        let _ = io.events.send(NetEvent::Status { generation, status });
+                                        if status != StatusReport::Ok {
+                                            if let Err(error) = release_remote(&mut sender, &mut sent, false).await {
+                                                break format!("释放输入失败：{error:#}");
+                                            }
+                                            if let Some(sink) = &io.audio { sink.reset(); }
+                                        }
+                                    }
+                                    Ok(Message::Clipboard(clip)) if clip.format == proto::ClipFormat::Utf8 => {
+                                        if let Ok(text) = String::from_utf8(clip.data) {
+                                            let _ = io.events.send(NetEvent::Clipboard { generation, text });
+                                        }
+                                    }
+                                    Ok(Message::Goodbye) => break "远端结束会话".to_owned(),
+                                    Ok(_) => {}
+                                    Err(error) => break format!("控制通道断开：{error:#}"),
+                                }
+                                control_read.set(read_control(receiver));
+                            }
+                            result = &mut frame_read => {
+                                match result {
+                                    Ok((header, payload)) => match header.kind {
+                                        proto::FrameKind::Video => {
+                                            if io.frames.send(ReceivedFrame { generation, header, payload }).is_err() {
+                                                break "窗口已关闭".to_owned();
+                                            }
+                                        }
+                                        proto::FrameKind::Audio => {
+                                            if status == StatusReport::Ok {
+                                                if let Some(sink) = &io.audio {
+                                                    sink.push(header.width as u32, header.height as usize, &payload);
+                                                }
+                                            }
+                                        }
+                                        proto::FrameKind::Clipboard => {
+                                            if let Ok(text) = String::from_utf8(payload) {
+                                                let _ = io.events.send(NetEvent::Clipboard { generation, text });
+                                            }
+                                        }
+                                        _ => {}
+                                    },
+                                    Err(error) => break format!("接收帧失败：{error:#}"),
+                                }
+                                frame_read.set(receive_frame());
+                            }
+                        }
+                    };
+                    io.state.generation.store(0, Ordering::Release);
+                    let _ = io.events.send(NetEvent::Disconnected(error.clone()));
+                    if let Some(sink) = &io.audio {
+                        sink.reset();
+                    }
+                    let _ = release_remote(&mut sender, &mut sent, true).await;
+                    connection.close(0u32.into(), b"reconnecting");
+                    if connected_at.elapsed() >= Duration::from_secs(10) {
+                        failures = 0;
+                    }
+                    error
+                }
+            }
+        };
+        io.state.generation.store(0, Ordering::Release);
+        if let Some(sink) = &io.audio {
+            sink.reset();
+        }
+        let delay = reconnect_backoff(failures);
+        failures = failures.saturating_add(1);
+        let _ = io.events.send(NetEvent::Disconnected(format!(
+            "{failure}；{} 秒后重连",
+            delay.as_secs()
+        )));
+        let retry = tokio::time::sleep(delay);
+        tokio::pin!(retry);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut io.shutdown => return Ok(()),
+                _ = &mut retry => break,
+                input = io.input.recv() => if input.is_none() { return Ok(()); },
+            }
+        }
+    }
+    endpoint.close(0u32.into(), b"client exit");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        assert_eq!(reconnect_backoff(0), Duration::from_secs(1));
+        assert_eq!(reconnect_backoff(2), Duration::from_secs(4));
+        assert_eq!(reconnect_backoff(4), Duration::from_secs(10));
+        assert_eq!(reconnect_backoff(9), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn old_generation_input_is_dropped() {
+        let outgoing = Outgoing {
+            generation: 1,
+            message: Message::Input(InputEvent::Key {
+                code: 0x1E,
+                extended: false,
+                pressed: true,
+            }),
+        };
+        assert!(!accepts_outgoing(&outgoing, 2, StatusReport::Ok));
+        assert!(accepts_outgoing(&outgoing, 1, StatusReport::Ok));
+    }
+
+    #[test]
+    fn input_blocked_unless_status_ok_but_release_allowed() {
+        let press = Outgoing {
+            generation: 3,
+            message: Message::Input(InputEvent::Key {
+                code: 0x1E,
+                extended: false,
+                pressed: true,
+            }),
+        };
+        let release = Outgoing {
+            generation: 3,
+            message: Message::Input(InputEvent::Key {
+                code: 0x1E,
+                extended: false,
+                pressed: false,
+            }),
+        };
+        assert!(!accepts_outgoing(
+            &press,
+            3,
+            StatusReport::MissingAccessibilityPermission
+        ));
+        assert!(accepts_outgoing(
+            &release,
+            3,
+            StatusReport::MissingAccessibilityPermission
+        ));
+    }
+
+    #[test]
+    fn sent_inputs_track_and_release() {
+        let mut sent = SentInputs::default();
+        sent.record(InputEvent::Key {
+            code: 0x1E,
+            extended: false,
+            pressed: true,
+        });
+        sent.record(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        assert!(sent.holds_scan(0x1E, false));
+        assert!(sent.holds_button(0));
+        let releases = sent.releases();
+        assert_eq!(releases.len(), 2);
+        assert!(!sent.holds_scan(0x1E, false));
+        assert!(!sent.holds_button(0));
+    }
+}

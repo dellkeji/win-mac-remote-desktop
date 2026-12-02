@@ -7,7 +7,14 @@
 //! 用法：
 //!   remote-agent --helper <路径> [--port 40443] [--dir ~/.config/win-mac-remote]
 //!
-//! 授权客户端：把客户端指纹写进 `<dir>/authorized_clients`，每行一个。
+//! 两种认证模式（按 `<dir>/password` 是否存在自动选择）：
+//!   - 未设置密码：TLS 客户端证书白名单。客户端指纹写进 `<dir>/authorized_clients`，每行一个。
+//!   - 已设置密码：密码认证。TLS 接受任意客户端证书，握手后校验 `Hello.password`；
+//!     `authorized_clients` 被忽略。密码文件由 `scripts/mac/set-password.sh` 生成，
+//!     内容为 `salt_hex:hash_hex`，其中
+//!     hash = SHA-256(salt_hex 的 ASCII 字节 || 密码的 UTF-8 字节)。
+//!     脚本与这里必须使用同一算法：salt 以十六进制字符串（32 个 ASCII 字符）参与哈希，
+//!     不是解码后的 16 字节。日志只记录模式与成功/失败，绝不打印密码或哈希。
 
 use anyhow::{anyhow, bail, Context, Result};
 use keymap::ModifierPreset;
@@ -17,7 +24,7 @@ use proto::{
 };
 use std::collections::BTreeSet;
 use std::io::{BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
@@ -88,6 +95,158 @@ impl Options {
             virtual_display,
         })
     }
+
+    /// 读取 `<dir>/password`。文件不存在表示未设置密码（走白名单模式）。
+    fn load_password(&self) -> Result<Option<PasswordCheck>> {
+        read_password_file(&self.dir)
+    }
+}
+
+/// 密码文件解析结果。只保存盐的 ASCII 形式与期望哈希，均不写日志。
+#[derive(Clone)]
+struct PasswordCheck {
+    /// salt 的十六进制文本本身（32 个 ASCII 字节），不是解码后的字节。
+    salt_hex_ascii: [u8; 32],
+    expected: [u8; 32],
+}
+
+impl PasswordCheck {
+    /// hash = SHA-256(salt_hex 的 ASCII 字节 || password 的 UTF-8 字节)。
+    fn verify(&self, password: &str) -> bool {
+        let mut data = Vec::with_capacity(self.salt_hex_ascii.len() + password.len());
+        data.extend_from_slice(&self.salt_hex_ascii);
+        data.extend_from_slice(password.as_bytes());
+        constant_time_eq(&sha256(&data), &self.expected)
+    }
+}
+
+fn read_password_file(dir: &Path) -> Result<Option<PasswordCheck>> {
+    let path = dir.join("password");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("读取 password 失败"),
+    };
+    let text = text.trim();
+    let (salt_hex, hash_hex) = text.split_once(':').ok_or_else(|| {
+        anyhow!("password 格式错误：应为 salt_hex:hash_hex，可用 scripts/mac/set-password.sh 重设")
+    })?;
+    // 只用解码验证格式，实际参与哈希的是原始 ASCII 文本。
+    if decode_hex::<16>(salt_hex).is_none() {
+        bail!("password 格式错误：salt 必须是 32 个十六进制字符");
+    }
+    let expected = decode_hex::<32>(hash_hex)
+        .ok_or_else(|| anyhow!("password 格式错误：哈希必须是 64 个十六进制字符"))?;
+    let mut salt_hex_ascii = [0u8; 32];
+    salt_hex_ascii.copy_from_slice(salt_hex.as_bytes());
+    Ok(Some(PasswordCheck {
+        salt_hex_ascii,
+        expected,
+    }))
+}
+
+fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (index, chunk) in text.as_bytes().chunks_exact(2).enumerate() {
+        let part = std::str::from_utf8(chunk).ok()?;
+        out[index] = u8::from_str_radix(part, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// 只依赖 std 的 SHA-256，避免为 mac-agent 新增依赖。
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut message = Vec::with_capacity(data.len() + 72);
+    message.extend_from_slice(data);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in message.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (index, word) in chunk.chunks_exact(4).enumerate() {
+            w[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for index in 16..64 {
+            let s0 = w[index - 15].rotate_right(7)
+                ^ w[index - 15].rotate_right(18)
+                ^ (w[index - 15] >> 3);
+            let s1 = w[index - 2].rotate_right(17)
+                ^ w[index - 2].rotate_right(19)
+                ^ (w[index - 2] >> 10);
+            w[index] = w[index - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[index - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for index in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[index])
+                .wrapping_add(w[index]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+
+    let mut digest = [0u8; 32];
+    for (index, word) in state.iter().enumerate() {
+        digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
 }
 
 /// 采集编码助手：子进程 + 两个方向的数据通道。
@@ -380,19 +539,28 @@ async fn main() -> Result<()> {
     eprintln!("agent 指纹：{}", identity.fingerprint());
     eprintln!("配置目录：{}", options.dir.display());
 
-    let allowed = read_authorized_clients(&options.dir)?;
-    if allowed.is_empty() {
-        eprintln!(
-            "注意：还没有授权任何客户端。把客户端指纹写入 {} 后重启。",
-            options.dir.join("authorized_clients").display()
-        );
-    }
-
+    let password = options.load_password()?;
     let helper = Helper::spawn(&options)?;
     eprintln!("采集助手已拉起：{}", options.helper.display());
 
     let bind: std::net::SocketAddr = format!("0.0.0.0:{}", options.port).parse()?;
-    let endpoint = transport::server_endpoint(&identity, allowed, bind)?;
+    let endpoint = match &password {
+        Some(_) => {
+            eprintln!("认证模式：密码（忽略 authorized_clients）");
+            transport::server_endpoint_open(&identity, bind)?
+        }
+        None => {
+            let allowed = read_authorized_clients(&options.dir)?;
+            if allowed.is_empty() {
+                eprintln!(
+                    "注意：还没有授权任何客户端，且未设置密码。把客户端指纹写入 {}，或用 scripts/mac/set-password.sh 设置密码后重启。",
+                    options.dir.join("authorized_clients").display()
+                );
+            }
+            eprintln!("认证模式：客户端证书白名单");
+            transport::server_endpoint(&identity, allowed, bind)?
+        }
+    };
     eprintln!("监听 {bind}");
     let busy = Arc::new(AtomicBool::new(false));
 
@@ -416,8 +584,10 @@ async fn main() -> Result<()> {
         let held = HeldState::new(handle.commands.clone(), lease);
         let width = options.width;
         let height = options.height;
+        let password = password.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle_session(session, handle, width, height, held).await {
+            if let Err(error) = handle_session(session, handle, width, height, password, held).await
+            {
                 eprintln!("会话结束：{error:#}");
             }
         });
@@ -429,6 +599,7 @@ async fn handle_session(
     helper: HelperHandle,
     width: u16,
     height: u16,
+    password: Option<PasswordCheck>,
     mut held: HeldState,
 ) -> Result<()> {
     let mut statuses = helper.status.clone();
@@ -450,6 +621,30 @@ async fn handle_session(
         .unwrap_or((width, height));
     // 在发送 Welcome 前标记当前版本；期间状态变化仍会由 changed() 补发。
     let status = *statuses.borrow_and_update();
+
+    if let Some(check) = &password {
+        if !check.verify(&hello.password) {
+            eprintln!("[session] 密码错误，拒绝 {}", session.peer_addr());
+            // 先回 Welcome 让客户端明确显示"密码错误"，随后关闭连接。
+            // 此时尚未进入主循环，held 里没有任何按键/鼠标状态，不会注入输入。
+            session
+                .send_control(&Message::Welcome(Welcome {
+                    protocol_version: PROTOCOL_VERSION,
+                    supports_444: false,
+                    status: StatusReport::WrongPassword,
+                    screen_width: width,
+                    screen_height: height,
+                    agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+                }))
+                .await?;
+            // QUIC 的 close 不保证已排队数据送达，留出时间让客户端读完 Welcome。
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            session.close("wrong password");
+            return Ok(());
+        }
+        eprintln!("[session] 密码校验通过");
+    }
+
     if !hello.is_compatible() {
         session
             .send_control(&Message::Welcome(Welcome {
@@ -806,6 +1001,169 @@ mod tests {
         header.width = 0;
         assert_eq!(video_dimensions(&packet(&header)), None);
         assert_eq!(video_dimensions(&[]), None);
+    }
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        assert_eq!(
+            sha256(b""),
+            decode_hex::<32>("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+                .unwrap()
+        );
+        assert_eq!(
+            sha256(b"abc"),
+            decode_hex::<32>("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+                .unwrap()
+        );
+        // 跨块与多块填充
+        assert_eq!(
+            sha256(&[b'a'; 64]),
+            decode_hex::<32>("ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+                .unwrap()
+        );
+        assert_eq!(
+            sha256(&[b'a'; 100]),
+            decode_hex::<32>("2816597888e4a0d3a36b82b83316ab32680eb8f00f8cd3b904d681246d285a0e")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn password_hash_uses_salt_hex_ascii_bytes() {
+        // 与 scripts/mac/set-password.sh 完全一致：
+        // printf '%s' "$salt$password" | shasum -a 256
+        let expected =
+            decode_hex::<32>("9f0232b35786d12e7b0eed22788c04ded3345531aacdc1a2bebf9437da71133a")
+                .unwrap();
+        assert_eq!(
+            sha256(b"00112233445566778899aabbccddeeffpassword123"),
+            expected
+        );
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "win-mac-remote-{label}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn password_file_roundtrip_and_mismatch() {
+        let dir = temp_dir("password");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("password"),
+            "00112233445566778899aabbccddeeff:9f0232b35786d12e7b0eed22788c04ded3345531aacdc1a2bebf9437da71133a\n",
+        )
+        .unwrap();
+
+        let check = read_password_file(&dir).unwrap().expect("应读到密码");
+        assert!(check.verify("password123"));
+        assert!(!check.verify("password124"));
+        assert!(!check.verify(""));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_or_malformed_password_file_is_reported_without_content() {
+        let dir = temp_dir("password-bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(read_password_file(&dir).unwrap().is_none());
+
+        for content in ["not-a-pair", "secret:zz", "zz:00"] {
+            std::fs::write(dir.join("password"), content).unwrap();
+            let error = match read_password_file(&dir) {
+                Err(error) => error.to_string(),
+                Ok(_) => panic!("格式错误必须报错"),
+            };
+            assert!(error.contains("格式错误"), "{error}");
+            assert!(!error.contains("secret"), "错误信息不能带文件内容：{error}");
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn wrong_password_closes_without_input_and_releases_lease() {
+        let server_id = Identity::generate("mac-agent").unwrap();
+        let client_id = Identity::generate("win-client").unwrap();
+        let endpoint =
+            transport::server_endpoint_open(&server_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+
+        let (commands, received) = std_mpsc::channel();
+        let (_frame_tx, frames) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
+        let (clips, _) = tokio::sync::broadcast::channel::<String>(8);
+        let (audio, _) = tokio::sync::broadcast::channel::<Arc<Vec<u8>>>(8);
+        let (_status_tx, status) = watch::channel(StatusReport::Ok);
+        let handle = HelperHandle {
+            commands: commands.clone(),
+            frames,
+            clips,
+            audio,
+            status,
+        };
+
+        let busy = Arc::new(AtomicBool::new(false));
+        let lease = ControlLease::try_acquire(&busy).unwrap();
+        let held = HeldState::new(commands, lease);
+        let check = PasswordCheck {
+            salt_hex_ascii: *b"00112233445566778899aabbccddeeff",
+            expected: decode_hex::<32>(
+                "9f0232b35786d12e7b0eed22788c04ded3345531aacdc1a2bebf9437da71133a",
+            )
+            .unwrap(),
+        };
+
+        let server = tokio::spawn(async move {
+            let session = transport::accept(&endpoint).await.unwrap();
+            handle_session(session, handle, 1920, 1080, Some(check), held)
+                .await
+                .unwrap();
+        });
+
+        let client_endpoint = transport::client_endpoint().unwrap();
+        let (mut session, _) = transport::connect_tofu(&client_endpoint, addr, &client_id)
+            .await
+            .unwrap();
+        session
+            .send_control(&Message::Hello(proto::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                preset: 0,
+                supports_444: false,
+                request_width: 1920,
+                request_height: 1080,
+                client_name: "win-client".to_owned(),
+                password: "wrong-password".to_owned(),
+            }))
+            .await
+            .unwrap();
+
+        match session.recv_control().await.unwrap() {
+            Message::Welcome(welcome) => {
+                assert_eq!(welcome.status, StatusReport::WrongPassword);
+                assert_eq!((welcome.screen_width, welcome.screen_height), (1920, 1080));
+            }
+            other => panic!("期望 WrongPassword 的 Welcome，实际 {other:?}"),
+        }
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_secs(5), session.recv_control())
+                .await
+                .expect("等待关闭不应超时");
+        assert!(closed.is_err(), "密码错误后必须关闭连接");
+
+        server.await.unwrap();
+        assert!(!busy.load(Ordering::Acquire), "控制租约必须释放");
+        assert!(
+            received.try_iter().next().is_none(),
+            "认证通过前不能注入任何输入"
+        );
     }
 
     #[test]

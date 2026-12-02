@@ -2,9 +2,10 @@
 # 把一台 Windows 客户端加入某台 Mac 的授权名单。
 #
 # 用法：
-#   ./authorize-client.sh mac-mini-1 <客户端指纹>
+#   ./authorize-client.sh <Mac 主机> <客户端指纹>
 #
-# 指纹从哪来：客户端首次运行会打印自己的证书指纹并写入 devices.toml 供人核对。
+# 指纹从哪来：客户端界面点「本机指纹」即可看到，也可以运行
+# `win-client.exe --print` 得到。
 # 授权名单保存在 Mac 上的 ~/.config/win-mac-remote/authorized_clients，每行一个指纹。
 set -euo pipefail
 
