@@ -34,6 +34,7 @@ struct Cli {
     addr: Option<String>,
     expect: Option<String>,
     password: Option<String>,
+    username: Option<String>,
     snapshot: Option<(PathBuf, u64)>,
     bitrate: Option<u32>,
     display: u8,
@@ -50,6 +51,7 @@ impl Cli {
                 "--addr" => cli.addr = Some(args.next().context("--addr 缺少参数")?),
                 "--expect" => cli.expect = Some(args.next().context("--expect 缺少参数")?),
                 "--password" => cli.password = Some(args.next().context("--password 缺少参数")?),
+                "--username" => cli.username = Some(args.next().context("--username 缺少参数")?),
                 "--display" => cli.display = args.next().context("--display 缺少参数")?.parse()?,
                 "--bitrate" => {
                     cli.bitrate = Some(args.next().context("--bitrate 缺少参数")?.parse()?)
@@ -73,13 +75,15 @@ enum Dialog {
         index: Option<usize>,
         name: String,
         addr: String,
+        username: String,
         password: String,
         remember: bool,
     },
-    /// 连接前的密码输入。
-    Password {
+    /// 登录：当 Mac 端启用了账号认证时出现。
+    Login {
         host: usize,
         addr: String,
+        username: String,
         password: String,
         remember: bool,
         error: Option<String>,
@@ -208,6 +212,7 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, cli: Cli) -> Self {
         install_fonts(&cc.egui_ctx);
+        apply_theme(&cc.egui_ctx);
         let identity = Identity::load_or_create(&hosts::config_dir()).expect("加载客户端身份失败");
         let (audio_player, audio_sink) = match audio::AudioPlayer::start() {
             Some((player, sink)) => (Some(player), Some(sink)),
@@ -245,8 +250,9 @@ impl App {
         // 命令行直连
         if let Some(addr) = cli.addr {
             let password = cli.password.unwrap_or_default();
+            let username = cli.username.unwrap_or_default();
             let fingerprint = cli.expect.and_then(|hex| Fingerprint::parse_hex(&hex).ok());
-            app.connect(addr, password, fingerprint, false);
+            app.connect(addr, username, password, fingerprint, false);
         }
         app
     }
@@ -255,6 +261,7 @@ impl App {
     fn connect(
         &mut self,
         addr: String,
+        username: String,
         password: String,
         fingerprint: Option<Fingerprint>,
         remember_password: bool,
@@ -277,6 +284,7 @@ impl App {
         let spec = ConnectSpec {
             addr: parsed,
             fingerprint,
+            username: username.clone(),
             password: password.clone(),
             bitrate_kbps: self.bitrate,
         };
@@ -390,9 +398,16 @@ impl App {
                             .iter()
                             .position(|host| host.addr == addr)
                             .unwrap_or(usize::MAX);
-                        self.dialog = Some(Dialog::Password {
+                        let username = self
+                            .book
+                            .hosts
+                            .get(host_index)
+                            .map(|host| host.username.clone())
+                            .unwrap_or_default();
+                        self.dialog = Some(Dialog::Login {
                             host: host_index,
                             addr,
+                            username,
                             password: String::new(),
                             remember: true,
                             error: Some(reason),
@@ -504,15 +519,27 @@ impl App {
         // 只有 Mac 端显式设置了密码时才会被要求输入（见 AuthFailed 分支）。
         self.pending_display = 0;
         let password = host.password.clone().unwrap_or_default();
-        self.connect(host.addr.clone(), password, fingerprint, false);
+        self.connect(
+            host.addr.clone(),
+            host.username.clone(),
+            password,
+            fingerprint,
+            false,
+        );
     }
 
     fn book_ui(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let _ = frame;
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("WinMacRemote");
-                ui.separator();
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("WinMacRemote")
+                        .size(18.0)
+                        .strong()
+                        .color(TEXT_MAIN),
+                );
+                ui.add_space(14.0);
                 let hint = "输入 IP:端口，例如 192.168.1.10:40443";
                 let width = (ui.available_width() - 220.0).max(200.0);
                 ui.add(
@@ -520,7 +547,11 @@ impl App {
                         .hint_text(hint)
                         .desired_width(width),
                 );
-                if ui.button("连接").clicked() {
+                let connect_button =
+                    egui::Button::new(egui::RichText::new("连接").color(egui::Color32::WHITE))
+                        .fill(ACCENT)
+                        .min_size(egui::vec2(64.0, 30.0));
+                if ui.add(connect_button).clicked() {
                     let addr = self.addr_input.trim().to_owned();
                     if addr.is_empty() {
                         self.error = Some("请先输入地址".to_owned());
@@ -528,9 +559,10 @@ impl App {
                     {
                         self.start_host(index);
                     } else {
-                        self.dialog = Some(Dialog::Password {
+                        self.dialog = Some(Dialog::Login {
                             host: usize::MAX,
                             addr,
+                            username: String::new(),
                             password: String::new(),
                             remember: true,
                             error: None,
@@ -542,6 +574,7 @@ impl App {
                         index: None,
                         name: String::new(),
                         addr: self.addr_input.trim().to_owned(),
+                        username: String::new(),
                         password: String::new(),
                         remember: true,
                     });
@@ -576,10 +609,8 @@ impl App {
                     let mut remove = None;
                     for (index, host) in self.book.hosts.iter().enumerate() {
                         let selected = self.selected == Some(index);
-                        let response = ui.add_sized(
-                            [ui.available_width(), 40.0],
-                            egui::SelectableLabel::new(selected, host.label()),
-                        );
+                        let response = host_row(ui, host, selected);
+                        ui.add_space(4.0);
                         if response.clicked() {
                             self.selected = Some(index);
                         }
@@ -610,6 +641,7 @@ impl App {
                                 index: Some(index),
                                 name: host.name.clone(),
                                 addr: host.addr.clone(),
+                                username: host.username.clone(),
                                 password: host.password.clone().unwrap_or_default(),
                                 remember: host.remember_password,
                             });
@@ -629,13 +661,34 @@ impl App {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(60.0);
-                ui.heading("连接一台 Mac");
-                ui.add_space(8.0);
-                ui.label("在左侧地址簿选择一台机器（双击连接），或在上方输入地址。");
-                ui.add_space(8.0);
-                ui.weak("首次连接会记住该机器的证书指纹；之后指纹变化会拒绝连接。");
-                ui.add_space(24.0);
+                ui.add_space(64.0);
+                egui::Frame::NONE
+                    .fill(CARD_BG)
+                    .corner_radius(14)
+                    .inner_margin(egui::Margin::same(28))
+                    .show(ui, |ui| {
+                        ui.set_max_width(520.0);
+                        ui.label(
+                            egui::RichText::new("连接一台 Mac")
+                                .size(19.0)
+                                .strong()
+                                .color(TEXT_MAIN),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("在左侧选择一台设备双击连接，或在上方输入地址。")
+                                .color(TEXT_WEAK),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "首次连接会记住这台 Mac 的证书指纹，之后指纹变化会拒绝连接。",
+                            )
+                            .size(12.5)
+                            .color(TEXT_WEAK),
+                        );
+                    });
+                ui.add_space(20.0);
                 if let Some(host) = self.selected.and_then(|index| self.book.hosts.get(index)) {
                     ui.label(format!("已选择：{}（{}）", host.label(), host.addr));
                     if ui.button("连接这台机器").clicked() {
@@ -960,6 +1013,49 @@ fn release_all(session: &mut SessionView, net: Option<&NetHandles>) {
     session.last_mouse = None;
 }
 
+/// 设备列表条目：两行卡片，选中时强调色描边。
+fn host_row(ui: &mut egui::Ui, host: &hosts::Host, selected: bool) -> egui::Response {
+    let width = ui.available_width();
+    let height = 54.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let painter = ui.painter();
+        let fill = if selected {
+            egui::Color32::from_rgb(233, 240, 255)
+        } else if hovered {
+            egui::Color32::from_rgb(240, 243, 249)
+        } else {
+            CARD_BG
+        };
+        painter.rect_filled(rect, egui::CornerRadius::same(10), fill);
+        if selected {
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(10),
+                egui::Stroke::new(1.5_f32, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let name_color = if selected { ACCENT } else { TEXT_MAIN };
+        painter.text(
+            rect.left_top() + egui::vec2(12.0, 9.0),
+            egui::Align2::LEFT_TOP,
+            host.label(),
+            egui::FontId::proportional(15.0),
+            name_color,
+        );
+        painter.text(
+            rect.left_top() + egui::vec2(12.0, 30.0),
+            egui::Align2::LEFT_TOP,
+            &host.addr,
+            egui::FontId::proportional(12.5),
+            TEXT_WEAK,
+        );
+    }
+    response
+}
+
 fn map_mouse(pos: egui::Pos2, rect: egui::Rect, width: usize, height: usize) -> Option<(i32, i32)> {
     if width == 0 || height == 0 || !rect.contains(pos) {
         return None;
@@ -1023,6 +1119,79 @@ fn upload_texture(ctx: &egui::Context, session: &mut SessionView) {
                 Some(ctx.load_texture("remote-video", image, egui::TextureOptions::LINEAR))
         }
     }
+}
+
+/// 扁平配色：浅灰底、白色卡片、单一强调色。
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(47, 111, 237);
+const PAGE_BG: egui::Color32 = egui::Color32::from_rgb(245, 246, 249);
+const CARD_BG: egui::Color32 = egui::Color32::from_rgb(252, 252, 254);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(224, 227, 234);
+const TEXT_MAIN: egui::Color32 = egui::Color32::from_rgb(28, 32, 38);
+const TEXT_WEAK: egui::Color32 = egui::Color32::from_rgb(120, 128, 140);
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    let mut visuals = egui::Visuals::light();
+
+    visuals.panel_fill = PAGE_BG;
+    visuals.window_fill = CARD_BG;
+    visuals.extreme_bg_color = egui::Color32::from_rgb(240, 242, 246);
+    visuals.faint_bg_color = egui::Color32::from_rgb(240, 242, 246);
+    visuals.window_corner_radius = egui::CornerRadius::same(14);
+    visuals.menu_corner_radius = egui::CornerRadius::same(10);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, BORDER);
+    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    visuals.override_text_color = Some(TEXT_MAIN);
+    visuals.hyperlink_color = ACCENT;
+
+    // 控件：无描边、圆角、悬停只加深底色，保持扁平。
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(8);
+        widget.bg_stroke = egui::Stroke::NONE;
+    }
+    visuals.widgets.noninteractive.bg_fill = CARD_BG;
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(238, 241, 246);
+    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(238, 241, 246);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(228, 233, 242);
+    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(228, 233, 242);
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(214, 222, 236);
+    visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(214, 222, 236);
+    style.visuals = visuals;
+
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(14.0, 7.0);
+    style.spacing.interact_size.y = 30.0;
+    style.spacing.window_margin = egui::Margin::same(16);
+
+    use egui::{FontFamily, FontId, TextStyle};
+    style.text_styles = [
+        (
+            TextStyle::Heading,
+            FontId::new(21.0, FontFamily::Proportional),
+        ),
+        (TextStyle::Body, FontId::new(15.0, FontFamily::Proportional)),
+        (
+            TextStyle::Button,
+            FontId::new(15.0, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Small,
+            FontId::new(12.5, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Monospace,
+            FontId::new(13.5, FontFamily::Monospace),
+        ),
+    ]
+    .into();
+    ctx.set_style(style);
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -1133,6 +1302,7 @@ impl App {
                 index,
                 mut name,
                 mut addr,
+                mut username,
                 mut password,
                 mut remember,
             } => {
@@ -1166,16 +1336,23 @@ impl App {
                                     .desired_width(280.0),
                             );
                             ui.end_row();
+                            ui.label("用户名");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut username)
+                                    .hint_text("Mac 端设置的远程用户名")
+                                    .desired_width(280.0),
+                            );
+                            ui.end_row();
                             ui.label("密码");
                             ui.add(
                                 egui::TextEdit::singleline(&mut password)
                                     .password(true)
-                                    .hint_text("留空表示不使用密码（推荐）")
+                                    .hint_text("Mac 端设置的密码")
                                     .desired_width(280.0),
                             );
                             ui.end_row();
                         });
-                    ui.checkbox(&mut remember, "记住密码（明文保存在本机地址簿）");
+                    ui.checkbox(&mut remember, "记住用户名和密码（明文保存在本机地址簿）");
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("保存").clicked() {
@@ -1216,45 +1393,65 @@ impl App {
                         index,
                         name,
                         addr,
+                        username,
                         password,
                         remember,
                     });
                 }
             }
-            Dialog::Password {
+            Dialog::Login {
                 host,
                 addr,
+                mut username,
                 mut password,
                 mut remember,
                 error,
             } => {
                 let mut close = false;
                 let mut connect = false;
-                egui::Window::new("连接")
+                egui::Window::new("登录")
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
-                        ui.label(format!("连接到 {addr}"));
+                        ui.label(egui::RichText::new(format!("连接到 {addr}")).strong());
+                        ui.add_space(8.0);
                         if let Some(error) = &error {
                             ui.colored_label(egui::Color32::from_rgb(200, 60, 60), error);
+                            ui.add_space(4.0);
                         }
-                        ui.add_space(6.0);
-                        let response = ui.add(
-                            egui::TextEdit::singleline(&mut password)
-                                .password(true)
-                                .hint_text("Mac 端设置的密码")
-                                .desired_width(260.0),
-                        );
+                        egui::Grid::new("login_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 10.0])
+                            .show(ui, |ui| {
+                                ui.label("用户名");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut username)
+                                        .hint_text("Mac 端设置的远程用户名")
+                                        .desired_width(240.0),
+                                );
+                                ui.end_row();
+                                ui.label("密码");
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(&mut password)
+                                        .password(true)
+                                        .hint_text("密码")
+                                        .desired_width(240.0),
+                                );
+                                if response.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    connect = true;
+                                }
+                                ui.end_row();
+                            });
+                        ui.add_space(4.0);
                         if host != usize::MAX {
-                            ui.checkbox(&mut remember, "记住密码");
+                            ui.checkbox(&mut remember, "记住用户名和密码");
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            let pressed = ui.button("连接").clicked()
-                                || (response.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                            if pressed {
+                            if ui.button("登录").clicked() {
                                 connect = true;
                             }
                             if ui.button("取消").clicked() {
@@ -1263,13 +1460,14 @@ impl App {
                         });
                     });
                 if connect {
-                    if password.is_empty() {
-                        self.dialog = Some(Dialog::Password {
+                    if username.trim().is_empty() || password.is_empty() {
+                        self.dialog = Some(Dialog::Login {
                             host,
                             addr,
+                            username,
                             password,
                             remember,
-                            error: Some("请输入密码".to_owned()),
+                            error: Some("请输入用户名和密码".to_owned()),
                         });
                         return;
                     }
@@ -1281,16 +1479,18 @@ impl App {
                         .and_then(|hex| Fingerprint::parse_hex(hex).ok());
                     if host != usize::MAX && remember {
                         if let Some(existing) = self.book.hosts.get_mut(host) {
+                            existing.username = username.clone();
                             existing.password = Some(password.clone());
                             existing.remember_password = true;
                             let _ = self.book.save();
                         }
                     }
-                    self.connect(addr, password, fingerprint, false);
+                    self.connect(addr, username, password, fingerprint, false);
                 } else if !close {
-                    self.dialog = Some(Dialog::Password {
+                    self.dialog = Some(Dialog::Login {
                         host,
                         addr,
+                        username,
                         password,
                         remember,
                         error,

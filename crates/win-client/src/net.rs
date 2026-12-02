@@ -20,6 +20,7 @@ pub struct ConnectSpec {
     pub addr: SocketAddr,
     /// 已知的服务器指纹；为空表示首次连接（TOFU）。
     pub fingerprint: Option<Fingerprint>,
+    pub username: String,
     pub password: String,
     pub bitrate_kbps: u32,
 }
@@ -316,6 +317,7 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                     request_width: 1920,
                     request_height: 1080,
                     client_name: "win-client".to_owned(),
+                    username: spec.username.clone(),
                     password: spec.password.clone(),
                 }))
                 .await?;

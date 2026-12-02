@@ -245,6 +245,7 @@ mod tests {
                 request_width: 2560,
                 request_height: 1440,
                 client_name: "win-client".to_owned(),
+                username: "tester".to_owned(),
                 password: String::new(),
             }))
             .await
@@ -320,6 +321,7 @@ mod tests {
                 request_width: 1920,
                 request_height: 1080,
                 client_name: "win-client".to_owned(),
+                username: "tester".to_owned(),
                 password: "secret".to_owned(),
             }))
             .await

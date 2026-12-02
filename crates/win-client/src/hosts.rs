@@ -19,6 +19,9 @@ pub struct Host {
     pub name: String,
     /// `IP:端口` 形式。
     pub addr: String,
+    /// 远程登录用户名；留空表示 Mac 端未启用账号认证。
+    #[serde(default)]
+    pub username: String,
     /// 首次连接后信任并记录的服务器证书指纹。
     #[serde(default)]
     pub fingerprint: Option<String>,
@@ -34,6 +37,7 @@ impl Host {
         Self {
             name,
             addr,
+            username: String::new(),
             fingerprint: None,
             password: None,
             remember_password: false,

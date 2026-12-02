@@ -104,6 +104,8 @@ impl Options {
 /// 密码文件解析结果。只保存盐的 ASCII 形式与期望哈希，均不写日志。
 #[derive(Clone)]
 struct PasswordCheck {
+    /// 允许的用户名；旧格式（只有 salt:hash）为 None，表示不校验用户名。
+    username: Option<String>,
     /// salt 的十六进制文本本身（32 个 ASCII 字节），不是解码后的字节。
     salt_hex_ascii: [u8; 32],
     expected: [u8; 32],
@@ -111,7 +113,12 @@ struct PasswordCheck {
 
 impl PasswordCheck {
     /// hash = SHA-256(salt_hex 的 ASCII 字节 || password 的 UTF-8 字节)。
-    fn verify(&self, password: &str) -> bool {
+    fn verify(&self, username: &str, password: &str) -> bool {
+        if let Some(expected) = &self.username {
+            if !constant_time_eq(expected.as_bytes(), username.as_bytes()) {
+                return false;
+            }
+        }
         let mut data = Vec::with_capacity(self.salt_hex_ascii.len() + password.len());
         data.extend_from_slice(&self.salt_hex_ascii);
         data.extend_from_slice(password.as_bytes());
@@ -127,9 +134,18 @@ fn read_password_file(dir: &Path) -> Result<Option<PasswordCheck>> {
         Err(error) => return Err(error).context("读取 password 失败"),
     };
     let text = text.trim();
-    let (salt_hex, hash_hex) = text.split_once(':').ok_or_else(|| {
-        anyhow!("password 格式错误：应为 salt_hex:hash_hex，可用 scripts/mac/set-password.sh 重设")
-    })?;
+    // 新格式 username:salt:hash；兼容旧的 salt:hash（不校验用户名）。
+    let fields: Vec<&str> = text.split(':').collect();
+    let (username, salt_hex, hash_hex) = match fields.as_slice() {
+        [salt, hash] => (None, *salt, *hash),
+        [user, salt, hash] => (Some((*user).to_owned()), *salt, *hash),
+        _ => bail!(
+            "password 格式错误：应为 username:salt:hash，可用 scripts/mac/set-password.sh 重设"
+        ),
+    };
+    if username.as_deref() == Some("") {
+        bail!("password 格式错误：用户名不能为空");
+    }
     // 只用解码验证格式，实际参与哈希的是原始 ASCII 文本。
     if decode_hex::<16>(salt_hex).is_none() {
         bail!("password 格式错误：salt 必须是 32 个十六进制字符");
@@ -139,6 +155,7 @@ fn read_password_file(dir: &Path) -> Result<Option<PasswordCheck>> {
     let mut salt_hex_ascii = [0u8; 32];
     salt_hex_ascii.copy_from_slice(salt_hex.as_bytes());
     Ok(Some(PasswordCheck {
+        username,
         salt_hex_ascii,
         expected,
     }))
@@ -598,8 +615,8 @@ async fn handle_session(
     let status = *statuses.borrow_and_update();
 
     if let Some(check) = &password {
-        if !check.verify(&hello.password) {
-            eprintln!("[session] 密码错误，拒绝 {}", session.peer_addr());
+        if !check.verify(&hello.username, &hello.password) {
+            eprintln!("[session] 用户名或密码错误，拒绝 {}", session.peer_addr());
             // 先回 Welcome 让客户端明确显示"密码错误"，随后关闭连接。
             // 此时尚未进入主循环，held 里没有任何按键/鼠标状态，不会注入输入。
             session
@@ -1028,16 +1045,26 @@ mod tests {
     fn password_file_roundtrip_and_mismatch() {
         let dir = temp_dir("password");
         std::fs::create_dir_all(&dir).unwrap();
+        // 旧格式：只有 salt:hash，不校验用户名。
         std::fs::write(
             dir.join("password"),
             "00112233445566778899aabbccddeeff:9f0232b35786d12e7b0eed22788c04ded3345531aacdc1a2bebf9437da71133a\n",
         )
         .unwrap();
-
         let check = read_password_file(&dir).unwrap().expect("应读到密码");
-        assert!(check.verify("password123"));
-        assert!(!check.verify("password124"));
-        assert!(!check.verify(""));
+        assert!(check.verify("anyone", "password123"));
+        assert!(!check.verify("anyone", "password124"));
+        assert!(!check.verify("anyone", ""));
+
+        // 新格式：username:salt:hash，用户名也必须匹配。
+        std::fs::write(
+            dir.join("password"),
+            "macuser:00112233445566778899aabbccddeeff:9f0232b35786d12e7b0eed22788c04ded3345531aacdc1a2bebf9437da71133a\n",
+        )
+        .unwrap();
+        let check = read_password_file(&dir).unwrap().expect("应读到密码");
+        assert!(check.verify("macuser", "password123"));
+        assert!(!check.verify("other", "password123"));
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1048,7 +1075,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(read_password_file(&dir).unwrap().is_none());
 
-        for content in ["not-a-pair", "secret:zz", "zz:00"] {
+        for content in [
+            "not-a-pair",
+            "secret:zz",
+            "zz:00",
+            "a:b:c:d",
+            ":00112233445566778899aabbccddeeff:00",
+        ] {
             std::fs::write(dir.join("password"), content).unwrap();
             let error = match read_password_file(&dir) {
                 Err(error) => error.to_string(),
@@ -1084,6 +1117,7 @@ mod tests {
 
         let held = HeldState::new(commands);
         let check = PasswordCheck {
+            username: None,
             salt_hex_ascii: *b"00112233445566778899aabbccddeeff",
             expected: decode_hex::<32>(
                 "9f0232b35786d12e7b0eed22788c04ded3345531aacdc1a2bebf9437da71133a",
@@ -1110,6 +1144,7 @@ mod tests {
                 request_width: 1920,
                 request_height: 1080,
                 client_name: "win-client".to_owned(),
+                username: "tester".to_owned(),
                 password: "wrong-password".to_owned(),
             }))
             .await

@@ -4,7 +4,7 @@ use crate::wire::{DecodeError, Reader, Writer};
 use std::fmt;
 
 /// 当前协议版本。字段含义变化时必须递增。
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// 单条控制消息的硬上限，防止异常长度耗尽内存。
 pub const MAX_MESSAGE_SIZE: usize = 8 * 1024 * 1024;
@@ -18,6 +18,8 @@ pub struct Hello {
     pub request_width: u16,
     pub request_height: u16,
     pub client_name: String,
+    /// 远程登录用户名。Mac 端开启密码认证时与密码一起校验；白名单模式忽略。
+    pub username: String,
     /// 明文密码。Mac 端开启密码认证时校验；白名单模式忽略。
     pub password: String,
 }
@@ -38,6 +40,7 @@ impl fmt::Debug for Hello {
             .field("request_width", &self.request_width)
             .field("request_height", &self.request_height)
             .field("client_name", &self.client_name)
+            .field("username", &self.username)
             .field(
                 "password",
                 &if self.password.is_empty() {
@@ -307,6 +310,7 @@ impl Message {
                 w.put_u16(hello.request_width);
                 w.put_u16(hello.request_height);
                 w.put_str(&hello.client_name);
+                w.put_str(&hello.username);
                 w.put_str(&hello.password);
             }
             Self::Welcome(welcome) => {
@@ -405,6 +409,7 @@ impl Message {
                 request_width: r.get_u16()?,
                 request_height: r.get_u16()?,
                 client_name: r.get_str()?.to_owned(),
+                username: r.get_str()?.to_owned(),
                 password: r.get_str()?.to_owned(),
             }),
             TAG_WELCOME => Self::Welcome(Welcome {
@@ -494,6 +499,7 @@ mod tests {
             request_width: 2560,
             request_height: 1440,
             client_name: "win-client".to_owned(),
+            username: "tester".to_owned(),
             password: "correct horse battery staple".to_owned(),
         }));
     }
@@ -507,6 +513,7 @@ mod tests {
             request_width: 1920,
             request_height: 1080,
             client_name: "win-client".to_owned(),
+            username: "tester".to_owned(),
             password: "密码 with spaces 🔑".to_owned(),
         }));
     }
@@ -653,6 +660,7 @@ mod tests {
             request_width: 1920,
             request_height: 1080,
             client_name: "x".to_owned(),
+            username: "x".to_owned(),
             password: String::new(),
         };
         assert!(!hello.is_compatible());
