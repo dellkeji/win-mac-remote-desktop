@@ -75,13 +75,6 @@ impl Cli {
     }
 }
 
-/// 已提交但尚未被 Mac 确认的凭据。
-struct PendingCredentials {
-    addr: String,
-    username: String,
-    password: String,
-}
-
 /// 弹窗状态。
 enum Dialog {
     /// 新建或编辑一台机器。
@@ -256,7 +249,6 @@ struct App {
     my_fingerprint: String,
     show_fingerprint: bool,
     provision: Option<Provision>,
-    pending_save: Option<PendingCredentials>,
 }
 
 impl App {
@@ -287,7 +279,7 @@ impl App {
             clipboard,
             last_clipboard: String::new(),
             last_clipboard_poll: Instant::now(),
-            show_stats: true,
+            show_stats: false,
             snapshot: cli.snapshot.clone(),
             snapshot_start: Instant::now(),
             bitrate: cli.bitrate.unwrap_or(DEFAULT_BITRATE_KBPS),
@@ -297,7 +289,6 @@ impl App {
             my_fingerprint,
             show_fingerprint: false,
             provision: None,
-            pending_save: None,
         };
         // 命令行直连
         if let Some(addr) = cli.addr {
@@ -520,19 +511,6 @@ impl App {
                     net.generation = generation;
                     net.detail = "已连接".to_owned();
                     net.status = Some(StatusReport::Ok);
-                    if let Some(pending) = self.pending_save.take() {
-                        if let Some(host) = self
-                            .book
-                            .hosts
-                            .iter_mut()
-                            .find(|host| host.addr == pending.addr)
-                        {
-                            host.username = pending.username;
-                            host.password = Some(pending.password);
-                            host.remember_password = true;
-                            let _ = self.book.save();
-                        }
-                    }
                     if let Some(session) = self.session.as_mut() {
                         session.sent = SentInputs::default();
                         session.last_mouse = None;
@@ -573,16 +551,7 @@ impl App {
                 }
                 NetEvent::AuthFailed(reason) => {
                     // Mac 端设了密码才会走到这里：弹密码框重新输入。
-                    self.pending_save = None;
                     let addr = net.host_addr.clone();
-                    // 已保存的密码被 Mac 拒绝，说明它过期或错了：清掉，避免下次再自动用错密码连。
-                    if let Some(host) = self.book.hosts.iter_mut().find(|host| host.addr == addr) {
-                        if host.password.is_some() {
-                            host.password = None;
-                            host.remember_password = false;
-                            let _ = self.book.save();
-                        }
-                    }
                     let restarted_with_password = matches!(&reason[..], r if r.contains("密码"));
                     if restarted_with_password {
                         let host_index = self
@@ -601,7 +570,13 @@ impl App {
                             host: host_index,
                             addr,
                             username,
-                            password: String::new(),
+                            // 回填刚才用的密码，方便只改一个字符重试；不因为一次失败就抹掉。
+                            password: self
+                                .book
+                                .hosts
+                                .get(host_index)
+                                .and_then(|h| h.password.clone())
+                                .unwrap_or_default(),
                             remember: true,
                             auto_init: self
                                 .book
@@ -952,8 +927,25 @@ impl App {
                     egui::Color32::from_rgb(200, 140, 60)
                 };
                 ui.colored_label(color, text);
+                if let Some(session) = self.session.as_ref() {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{:.0} fps · {:.1} Mbps · {:.1} ms",
+                            session.stats.fps, session.stats.mbps, session.stats.decode_ms
+                        ))
+                        .color(egui::Color32::from_rgb(120, 128, 140)),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("统计").clicked() {
+                    if ui
+                        .button(if self.show_stats {
+                            "隐藏详情"
+                        } else {
+                            "详细信息"
+                        })
+                        .clicked()
+                    {
                         self.show_stats = !self.show_stats;
                     }
                 });
@@ -993,18 +985,56 @@ impl App {
                             (self.audio_chunks, self.audio_peak),
                         )
                     }) {
-                        let position = image_rect.min + egui::vec2(8.0, 8.0);
+                        // 放在左下角：右上角是 Mac 菜单栏图标区，不能遮挡。
+                        let position = egui::pos2(
+                            image_rect.left() + 10.0,
+                            image_rect.bottom() - 10.0 - 128.0,
+                        );
+                        let mut close = false;
                         egui::Area::new(egui::Id::new("stats"))
                             .fixed_pos(position)
                             .order(egui::Order::Foreground)
-                            .interactable(false)
                             .show(ui.ctx(), |ui| {
-                                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                    for line in stats {
-                                        ui.monospace(line);
-                                    }
-                                });
+                                egui::Frame::popup(ui.style())
+                                    .fill(egui::Color32::from_rgba_unmultiplied(18, 20, 26, 225))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("连接详情")
+                                                    .size(12.0)
+                                                    .color(egui::Color32::from_rgb(170, 178, 190)),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new("✕")
+                                                                    .size(12.0)
+                                                                    .color(
+                                                                        egui::Color32::from_rgb(
+                                                                            170, 178, 190,
+                                                                        ),
+                                                                    ),
+                                                            )
+                                                            .frame(false),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        close = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        for line in stats {
+                                            ui.monospace(line);
+                                        }
+                                    });
                             });
+                        if close {
+                            self.show_stats = false;
+                        }
                     }
                 }
                 if !connected {
@@ -1771,14 +1801,16 @@ impl App {
                         .get(host)
                         .and_then(|h| h.fingerprint.as_deref())
                         .and_then(|hex| Fingerprint::parse_hex(hex).ok());
-                    // 凭据先放在"待确认"里，连接成功（密码被 Mac 接受）后才写入地址簿；
-                    // 否则输错一次就会被永久记住，之后每次点设备都用错误密码自动连。
-                    self.pending_save =
-                        (host != usize::MAX && remember).then(|| PendingCredentials {
-                            addr: addr.clone(),
-                            username: username.clone(),
-                            password: password.clone(),
-                        });
+                    // 勾选"记住"就立即写入地址簿：用户预期是"填一次以后不用再填"。
+                    // 若随后被 Mac 拒绝，会把错误回填到登录框里方便修改，而不是悄悄丢掉。
+                    if host != usize::MAX && remember {
+                        if let Some(existing) = self.book.hosts.get_mut(host) {
+                            existing.username = username.clone();
+                            existing.password = Some(password.clone());
+                            existing.remember_password = true;
+                            let _ = self.book.save();
+                        }
+                    }
                     self.begin(addr, username, password, fingerprint, host, auto_init);
                 } else if !close {
                     self.dialog = Some(Dialog::Login {
