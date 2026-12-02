@@ -1,0 +1,216 @@
+//! 用 macOS 账户密码做认证：通过 PAM 在本机校验，不保存也不转发密码。
+//!
+//! 只在 macOS 上编译；其他平台提供恒为失败的空实现，保证 workspace 能跨平台构建。
+//!
+//! 为什么用 PAM 而不是自己读 shadow：macOS 的账户凭据由 opendirectory 管理，
+//! SecureToken 账户还要经过密钥派生，只有系统认证栈能正确校验。
+
+#[cfg(not(target_os = "macos"))]
+pub fn authenticate(_username: &str, _password: &str) -> Result<bool, String> {
+    Err("账户认证只在 macOS 上可用".to_owned())
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::ptr;
+    use std::sync::OnceLock;
+
+    const PAM_SUCCESS: c_int = 0;
+    const PAM_PROMPT_ECHO_OFF: c_int = 1;
+    const PAM_PROMPT_ECHO_ON: c_int = 2;
+    /// 系统里这类"只做密码校验"的服务名；按顺序尝试。
+    const SERVICES: [&str; 3] = ["checkpw", "login", "screensaver"];
+
+    type PamHandle = *mut c_void;
+    type ConvFn = unsafe extern "C" fn(
+        count: c_int,
+        messages: *mut *const PamMessage,
+        responses: *mut *mut PamResponse,
+        data: *mut c_void,
+    ) -> c_int;
+
+    #[repr(C)]
+    struct PamMessage {
+        msg_style: c_int,
+        msg: *const c_char,
+    }
+
+    #[repr(C)]
+    struct PamResponse {
+        resp: *mut c_char,
+        resp_retcode: c_int,
+    }
+
+    #[repr(C)]
+    struct PamConv {
+        conv: Option<ConvFn>,
+        appdata_ptr: *mut c_void,
+    }
+
+    struct Context {
+        username: CString,
+        password: CString,
+    }
+
+    struct Api {
+        pam_start: unsafe extern "C" fn(
+            *const c_char,
+            *const c_char,
+            *const PamConv,
+            *mut PamHandle,
+        ) -> c_int,
+        pam_authenticate: unsafe extern "C" fn(PamHandle, c_int) -> c_int,
+        pam_end: unsafe extern "C" fn(PamHandle, c_int) -> c_int,
+    }
+
+    unsafe fn load() -> Result<&'static Api, String> {
+        static API: OnceLock<Result<Api, String>> = OnceLock::new();
+        let api = API.get_or_init(|| {
+            let library = dlopen(c"libpam.2.dylib".as_ptr(), RTLD_NOW);
+            if library.is_null() {
+                return Err("无法加载 libpam".to_owned());
+            }
+            let start = dlsym(library, c"pam_start".as_ptr());
+            let authenticate = dlsym(library, c"pam_authenticate".as_ptr());
+            let end = dlsym(library, c"pam_end".as_ptr());
+            if start.is_null() || authenticate.is_null() || end.is_null() {
+                return Err("libpam 缺少需要的符号".to_owned());
+            }
+            Ok(Api {
+                pam_start: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(
+                        *const c_char,
+                        *const c_char,
+                        *const PamConv,
+                        *mut PamHandle,
+                    ) -> c_int,
+                >(start),
+                pam_authenticate: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(PamHandle, c_int) -> c_int,
+                >(authenticate),
+                pam_end: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(PamHandle, c_int) -> c_int,
+                >(end),
+            })
+        });
+        match api {
+            Ok(api) => Ok(api),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    extern "C" {
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn malloc(size: usize) -> *mut c_void;
+    }
+    const RTLD_NOW: c_int = 2;
+
+    /// PAM 会自己 free 这些字符串，所以必须用 malloc 分配。
+    unsafe fn duplicate(text: &CString) -> *mut c_char {
+        let bytes = text.as_bytes_with_nul();
+        let buffer = malloc(bytes.len()) as *mut u8;
+        if buffer.is_null() {
+            return ptr::null_mut();
+        }
+        ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
+        buffer as *mut c_char
+    }
+
+    unsafe extern "C" fn conversation(
+        count: c_int,
+        messages: *mut *const PamMessage,
+        responses: *mut *mut PamResponse,
+        data: *mut c_void,
+    ) -> c_int {
+        if count <= 0 || messages.is_null() || responses.is_null() || data.is_null() {
+            return 19; // PAM_CONV_ERR
+        }
+        let context = &*(data as *const Context);
+        let responses = std::slice::from_raw_parts_mut(*responses, count as usize);
+        for (index, slot) in responses.iter_mut().enumerate() {
+            let message = *messages.add(index);
+            if message.is_null() {
+                continue;
+            }
+            slot.resp = match (*message).msg_style {
+                PAM_PROMPT_ECHO_OFF => duplicate(&context.password),
+                PAM_PROMPT_ECHO_ON => duplicate(&context.username),
+                _ => ptr::null_mut(),
+            };
+            slot.resp_retcode = 0;
+        }
+        PAM_SUCCESS
+    }
+
+    pub fn authenticate(username: &str, password: &str) -> Result<bool, String> {
+        if username.is_empty() || password.is_empty() {
+            return Ok(false);
+        }
+        let api = unsafe { load()? };
+        let user = CString::new(username).map_err(|_| "用户名包含非法字符".to_owned())?;
+        let pass = CString::new(password).map_err(|_| "密码包含非法字符".to_owned())?;
+        let context = Context {
+            username: user.clone(),
+            password: pass,
+        };
+        let conv = PamConv {
+            conv: Some(conversation),
+            appdata_ptr: &context as *const Context as *mut c_void,
+        };
+
+        let mut last_error = String::new();
+        for service in SERVICES {
+            let service = CString::new(service).expect("服务名固定");
+            let mut handle: PamHandle = ptr::null_mut();
+            let status = unsafe {
+                (api.pam_start)(
+                    service.as_ptr(),
+                    user.as_ptr(),
+                    &conv,
+                    &mut handle as *mut PamHandle,
+                )
+            };
+            if status != PAM_SUCCESS || handle.is_null() {
+                last_error = format!("pam_start 失败：{status}");
+                continue;
+            }
+            let result = unsafe { (api.pam_authenticate)(handle, 0) };
+            unsafe {
+                (api.pam_end)(handle, result);
+            }
+            // 服务名不存在时 pam_start 会失败；能跑到这里就说明这组配置可用。
+            return Ok(result == PAM_SUCCESS);
+        }
+        Err(last_error)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use imp::authenticate;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn empty_credentials_never_authenticate() {
+        // 空输入必须直接失败，且不能真的去调用认证栈。
+        assert!(!super::authenticate("", "").unwrap_or(false));
+        assert!(!super::authenticate("someone", "").unwrap_or(false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unknown_user_is_rejected_without_touching_real_account() {
+        // 用不存在的账户验证调用链能跑通；不碰真实账户，避免影响密码策略。
+        let result = super::authenticate("wmr-no-such-user-42", "definitely-wrong-password");
+        match result {
+            Ok(false) => {}
+            Ok(true) => panic!("不存在的用户不可能认证成功"),
+            Err(error) => panic!("PAM 调用链不可用：{error}"),
+        }
+    }
+}

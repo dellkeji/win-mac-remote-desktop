@@ -30,6 +30,8 @@ use std::sync::{mpsc as std_mpsc, Arc};
 use tokio::sync::watch;
 use transport::{Identity, Session};
 
+mod pam;
+
 const DEFAULT_PORT: u16 = 40443;
 /// 客户端连上后必须在此时间内发出 Hello，否则释放控制租约。
 const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
@@ -94,10 +96,57 @@ impl Options {
             virtual_display,
         })
     }
+}
 
-    /// 读取 `<dir>/password`。文件不存在表示未设置密码（走白名单模式）。
-    fn load_password(&self) -> Result<Option<PasswordCheck>> {
-        read_password_file(&self.dir)
+/// 认证方式，由配置目录里的文件决定。
+#[derive(Clone)]
+enum AuthMode {
+    /// 客户端证书白名单（默认）。
+    AllowList,
+    /// 远程账号密码（加盐 SHA-256）。
+    Password(PasswordCheck),
+    /// macOS 账户密码，经 PAM 本机校验。
+    Account,
+}
+
+fn load_auth(dir: &Path) -> Result<AuthMode> {
+    let mode = std::fs::read_to_string(dir.join("auth"))
+        .ok()
+        .map(|text| text.trim().to_owned());
+    match mode.as_deref() {
+        Some("account") => Ok(AuthMode::Account),
+        Some("password") => read_password_file(dir)?.map_or_else(
+            || {
+                bail!(
+                    "auth 指定了 password 模式，但没有 {}；请运行 scripts/mac/set-password.sh",
+                    dir.join("password").display()
+                )
+            },
+            |check| Ok(AuthMode::Password(check)),
+        ),
+        None => Ok(match read_password_file(dir)? {
+            Some(check) => AuthMode::Password(check),
+            None => AuthMode::AllowList,
+        }),
+        Some(other) => bail!("auth 文件内容无法识别：{other}（应为 account 或 password）"),
+    }
+}
+
+/// 校验客户端提交的凭据。白名单模式在 TLS 层已经验过，这里直接放行。
+async fn check_credentials(auth: &AuthMode, username: &str, password: &str) -> Result<bool> {
+    match auth {
+        AuthMode::AllowList => Ok(true),
+        AuthMode::Password(check) => Ok(check.verify(username, password)),
+        AuthMode::Account => {
+            let user = username.to_owned();
+            let pass = password.to_owned();
+            // PAM 是阻塞调用，放到阻塞线程池，避免占住运行时线程。
+            match tokio::task::spawn_blocking(move || pam::authenticate(&user, &pass)).await {
+                Ok(Ok(granted)) => Ok(granted),
+                Ok(Err(error)) => bail!("账户认证不可用：{error}"),
+                Err(error) => bail!("账户认证任务失败：{error}"),
+            }
+        }
     }
 }
 
@@ -537,21 +586,26 @@ async fn main() -> Result<()> {
     eprintln!("agent 指纹：{}", identity.fingerprint());
     eprintln!("配置目录：{}", options.dir.display());
 
-    let password = options.load_password()?;
+    let auth = load_auth(&options.dir)?;
     let helper = Helper::spawn(&options)?;
     eprintln!("采集助手已拉起：{}", options.helper.display());
 
     let bind: std::net::SocketAddr = format!("0.0.0.0:{}", options.port).parse()?;
-    let endpoint = match &password {
-        Some(_) => {
-            eprintln!("认证模式：密码（忽略 authorized_clients）");
+    let endpoint = match &auth {
+        AuthMode::Password(_) | AuthMode::Account => {
+            match &auth {
+                AuthMode::Account => {
+                    eprintln!("认证模式：macOS 账户密码（PAM，忽略 authorized_clients）")
+                }
+                _ => eprintln!("认证模式：远程账号密码（忽略 authorized_clients）"),
+            }
             transport::server_endpoint_open(&identity, bind)?
         }
-        None => {
+        AuthMode::AllowList => {
             let allowed = read_authorized_clients(&options.dir)?;
             if allowed.is_empty() {
                 eprintln!(
-                    "注意：还没有授权任何客户端，且未设置密码。把客户端指纹写入 {}，或用 scripts/mac/set-password.sh 设置密码后重启。",
+                    "注意：还没有授权任何客户端，且未设置账号。把客户端指纹写入 {}，或运行 scripts/mac/set-password.sh 设置账号后重启。",
                     options.dir.join("authorized_clients").display()
                 );
             }
@@ -576,10 +630,9 @@ async fn main() -> Result<()> {
         let held = HeldState::new(handle.commands.clone());
         let width = options.width;
         let height = options.height;
-        let password = password.clone();
+        let auth = auth.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle_session(session, handle, width, height, password, held).await
-            {
+            if let Err(error) = handle_session(session, handle, width, height, auth, held).await {
                 eprintln!("会话结束：{error:#}");
             }
         });
@@ -591,7 +644,7 @@ async fn handle_session(
     helper: HelperHandle,
     width: u16,
     height: u16,
-    password: Option<PasswordCheck>,
+    auth: AuthMode,
     mut held: HeldState,
 ) -> Result<()> {
     let mut statuses = helper.status.clone();
@@ -614,27 +667,24 @@ async fn handle_session(
     // 在发送 Welcome 前标记当前版本；期间状态变化仍会由 changed() 补发。
     let status = *statuses.borrow_and_update();
 
-    if let Some(check) = &password {
-        if !check.verify(&hello.username, &hello.password) {
-            eprintln!("[session] 用户名或密码错误，拒绝 {}", session.peer_addr());
-            // 先回 Welcome 让客户端明确显示"密码错误"，随后关闭连接。
-            // 此时尚未进入主循环，held 里没有任何按键/鼠标状态，不会注入输入。
-            session
-                .send_control(&Message::Welcome(Welcome {
-                    protocol_version: PROTOCOL_VERSION,
-                    supports_444: false,
-                    status: StatusReport::WrongPassword,
-                    screen_width: width,
-                    screen_height: height,
-                    agent_version: env!("CARGO_PKG_VERSION").to_owned(),
-                }))
-                .await?;
-            // QUIC 的 close 不保证已排队数据送达，留出时间让客户端读完 Welcome。
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            session.close("wrong password");
-            return Ok(());
-        }
-        eprintln!("[session] 密码校验通过");
+    if !check_credentials(&auth, &hello.username, &hello.password).await? {
+        eprintln!("[session] 用户名或密码错误，拒绝 {}", session.peer_addr());
+        // 先回 Welcome 让客户端明确显示"密码错误"，随后关闭连接。
+        // 此时尚未进入主循环，held 里没有任何按键/鼠标状态，不会注入输入。
+        session
+            .send_control(&Message::Welcome(Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                supports_444: false,
+                status: StatusReport::WrongPassword,
+                screen_width: width,
+                screen_height: height,
+                agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+            }))
+            .await?;
+        // QUIC 的 close 不保证已排队数据送达，留出时间让客户端读完 Welcome。
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        session.close("wrong password");
+        return Ok(());
     }
 
     if !hello.is_compatible() {
@@ -1127,7 +1177,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let session = transport::accept(&endpoint).await.unwrap();
-            handle_session(session, handle, 1920, 1080, Some(check), held)
+            handle_session(session, handle, 1920, 1080, AuthMode::Password(check), held)
                 .await
                 .unwrap();
         });
