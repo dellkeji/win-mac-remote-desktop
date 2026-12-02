@@ -9,6 +9,7 @@ mod audio;
 mod hosts;
 mod keys;
 mod net;
+mod provision;
 mod video;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -39,6 +40,7 @@ struct Cli {
     bitrate: Option<u32>,
     display: u8,
     print: bool,
+    init: bool,
 }
 
 impl Cli {
@@ -48,6 +50,7 @@ impl Cli {
         while let Some(argument) = args.next() {
             match argument.as_str() {
                 "--print" => cli.print = true,
+                "--init-mac" => cli.init = true,
                 "--addr" => cli.addr = Some(args.next().context("--addr 缺少参数")?),
                 "--expect" => cli.expect = Some(args.next().context("--expect 缺少参数")?),
                 "--password" => cli.password = Some(args.next().context("--password 缺少参数")?),
@@ -86,6 +89,7 @@ enum Dialog {
         username: String,
         password: String,
         remember: bool,
+        auto_init: bool,
         error: Option<String>,
     },
 }
@@ -143,6 +147,39 @@ impl Default for SessionView {
             request_keyframe_at: None,
             stats: Stats::default(),
         }
+    }
+}
+
+/// 正在进行的远程初始化：SSH 跑脚本，日志实时显示。
+struct Provision {
+    lines: mpsc::Receiver<String>,
+    result: mpsc::Receiver<Result<String>>,
+    log: Vec<String>,
+    host_index: usize,
+    addr: String,
+    username: String,
+    password: String,
+    fingerprint: Option<Fingerprint>,
+    finished: Option<Result<String>>,
+}
+
+impl Provision {
+    fn pump(&mut self) {
+        while let Ok(line) = self.lines.try_recv() {
+            self.log.push(line);
+            if self.log.len() > 400 {
+                self.log.remove(0);
+            }
+        }
+        if self.finished.is_none() {
+            if let Ok(result) = self.result.try_recv() {
+                self.finished = Some(result);
+            }
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.finished.is_none()
     }
 }
 
@@ -207,6 +244,7 @@ struct App {
     /// 本机指纹，显示给用户授权用。
     my_fingerprint: String,
     show_fingerprint: bool,
+    provision: Option<Provision>,
 }
 
 impl App {
@@ -246,6 +284,7 @@ impl App {
             audio_peak: 0,
             my_fingerprint,
             show_fingerprint: false,
+            provision: None,
         };
         // 命令行直连
         if let Some(addr) = cli.addr {
@@ -255,6 +294,132 @@ impl App {
             app.connect(addr, username, password, fingerprint, false);
         }
         app
+    }
+
+    /// 需要时先 SSH 初始化，再建立连接。
+    fn begin(
+        &mut self,
+        addr: String,
+        username: String,
+        password: String,
+        fingerprint: Option<Fingerprint>,
+        host_index: usize,
+        auto_init: bool,
+    ) {
+        if !auto_init {
+            self.connect(addr, username, password, fingerprint, false);
+            return;
+        }
+        let (line_tx, line_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        provision::spawn_provision(
+            addr.clone(),
+            username.clone(),
+            password.clone(),
+            line_tx,
+            result_tx,
+        );
+        self.provision = Some(Provision {
+            lines: line_rx,
+            result: result_rx,
+            log: vec!["[init] 通过 SSH 连接 Mac…".to_owned()],
+            host_index,
+            addr,
+            username,
+            password,
+            fingerprint,
+            finished: None,
+        });
+    }
+
+    fn poll_provision(&mut self) {
+        let Some(provision) = self.provision.as_mut() else {
+            return;
+        };
+        provision.pump();
+        if matches!(&provision.finished, Some(Ok(_))) {
+            let Some(done) = self.provision.take() else {
+                return;
+            };
+            if let Some(host) = self.book.hosts.get_mut(done.host_index) {
+                host.initialized = true;
+                let _ = self.book.save();
+            }
+            self.connect(
+                done.addr,
+                done.username,
+                done.password,
+                done.fingerprint,
+                false,
+            );
+        }
+    }
+
+    fn provision_window(&mut self, ctx: &egui::Context) {
+        let Some(provision) = self.provision.as_mut() else {
+            return;
+        };
+        let running = provision.running();
+        let failure = match &provision.finished {
+            Some(Err(error)) => Some(format!("{error:#}")),
+            _ => None,
+        };
+        let mut connect_anyway = false;
+        let mut dismiss = false;
+        egui::Window::new(if running {
+            "正在初始化 Mac"
+        } else {
+            "初始化未完成"
+        })
+        .collapsible(false)
+        .resizable(true)
+        .default_width(720.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            if running {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("正在通过 SSH 构建并启动服务，可能需要 1–2 分钟…");
+                });
+            } else if let Some(error) = &failure {
+                ui.colored_label(egui::Color32::from_rgb(200, 60, 60), error);
+                ui.add_space(4.0);
+                ui.weak("可以手动在 Mac 上运行 install.sh 后重试，或直接尝试连接现有服务。");
+            }
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for line in &provision.log {
+                        ui.monospace(line);
+                    }
+                });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if !running {
+                    if ui.button("仍然连接").clicked() {
+                        connect_anyway = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        dismiss = true;
+                    }
+                }
+            });
+        });
+        if connect_anyway {
+            if let Some(done) = self.provision.take() {
+                self.connect(
+                    done.addr,
+                    done.username,
+                    done.password,
+                    done.fingerprint,
+                    false,
+                );
+            }
+        } else if dismiss {
+            self.provision = None;
+        }
     }
 
     /// 发起一次连接；已有连接先断开。
@@ -410,6 +575,12 @@ impl App {
                             username,
                             password: String::new(),
                             remember: true,
+                            auto_init: self
+                                .book
+                                .hosts
+                                .get(host_index)
+                                .map(|h| !h.initialized)
+                                .unwrap_or(true),
                             error: Some(reason),
                         });
                     } else {
@@ -515,17 +686,28 @@ impl App {
             self.error = Some("保存的服务器指纹格式无效，请编辑该机器后重试".to_owned());
             return;
         }
-        // 默认走客户端证书白名单：不需要密码，直接连。
-        // 只有 Mac 端显式设置了密码时才会被要求输入（见 AuthFailed 分支）。
         self.pending_display = 0;
-        let password = host.password.clone().unwrap_or_default();
-        self.connect(
-            host.addr.clone(),
-            host.username.clone(),
-            password,
-            fingerprint,
-            false,
-        );
+        let has_password = host.password.as_deref().is_some_and(|p| !p.is_empty());
+        if host.initialized && has_password && !host.username.is_empty() {
+            // 初始化过且记住了凭据：直接连，日常使用不再输入。
+            self.connect(
+                host.addr.clone(),
+                host.username.clone(),
+                host.password.clone().unwrap_or_default(),
+                fingerprint,
+                false,
+            );
+        } else {
+            self.dialog = Some(Dialog::Login {
+                host: index,
+                addr: host.addr.clone(),
+                username: host.username.clone(),
+                password: String::new(),
+                remember: true,
+                auto_init: !host.initialized,
+                error: None,
+            });
+        }
     }
 
     fn book_ui(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -565,6 +747,7 @@ impl App {
                             username: String::new(),
                             password: String::new(),
                             remember: true,
+                            auto_init: true,
                             error: None,
                         });
                     }
@@ -1228,6 +1411,7 @@ fn install_fonts(ctx: &egui::Context) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.poll_provision();
         self.poll_network(ctx);
         if self.net.is_some() {
             self.session_ui(ctx);
@@ -1238,6 +1422,7 @@ impl eframe::App for App {
             self.book_ui(ctx, frame);
         }
         self.dialogs(ctx);
+        self.provision_window(ctx);
 
         // 自动化：到时间写一帧画面并退出
         if let Some((path, seconds)) = self.snapshot.clone() {
@@ -1405,6 +1590,7 @@ impl App {
                 mut username,
                 mut password,
                 mut remember,
+                mut auto_init,
                 error,
             } => {
                 let mut close = false;
@@ -1448,6 +1634,10 @@ impl App {
                         ui.add_space(4.0);
                         if host != usize::MAX {
                             ui.checkbox(&mut remember, "记住用户名和密码");
+                            ui.checkbox(
+                                &mut auto_init,
+                                "连接前自动初始化 Mac（通过 SSH 构建并启动服务）",
+                            );
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -1467,6 +1657,7 @@ impl App {
                             username,
                             password,
                             remember,
+                            auto_init,
                             error: Some("请输入用户名和密码".to_owned()),
                         });
                         return;
@@ -1485,7 +1676,7 @@ impl App {
                             let _ = self.book.save();
                         }
                     }
-                    self.connect(addr, username, password, fingerprint, false);
+                    self.begin(addr, username, password, fingerprint, host, auto_init);
                 } else if !close {
                     self.dialog = Some(Dialog::Login {
                         host,
@@ -1493,6 +1684,7 @@ impl App {
                         username,
                         password,
                         remember,
+                        auto_init,
                         error,
                     });
                 }
@@ -1507,6 +1699,26 @@ fn main() -> Result<()> {
     if cli.print {
         println!("{}", identity.fingerprint());
         return Ok(());
+    }
+    if cli.init {
+        let addr = cli.addr.clone().context("--init-mac 需要配合 --addr")?;
+        let username = cli.username.clone().context("--init-mac 需要 --username")?;
+        let password = cli.password.clone().context("--init-mac 需要 --password")?;
+        let host = addr.split(':').next().unwrap_or(&addr).to_owned();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("创建运行时失败")?;
+        let result = runtime.block_on(provision::provision(&host, &username, &password, |line| {
+            println!("{line}");
+        }));
+        match result {
+            Ok(message) => {
+                println!("{message}");
+                return Ok(());
+            }
+            Err(error) => bail!("{error:#}"),
+        }
     }
     let snapshot = cli.snapshot.is_some();
     let options = eframe::NativeOptions {

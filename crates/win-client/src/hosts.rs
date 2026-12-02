@@ -30,6 +30,9 @@ pub struct Host {
     pub password: Option<String>,
     #[serde(default)]
     pub remember_password: bool,
+    /// 已成功执行过一次远程初始化（之后连接不再跑 SSH）。
+    #[serde(default)]
+    pub initialized: bool,
 }
 
 impl Host {
@@ -41,6 +44,7 @@ impl Host {
             fingerprint: None,
             password: None,
             remember_password: false,
+            initialized: false,
         }
     }
 
