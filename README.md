@@ -74,7 +74,18 @@ bash scripts/mac/install.sh
 或直接改 `set-password.sh`。
 
 > 为什么这一步不能从客户端触发：客户端连接之前必须有 agent 在监听，而构建签名要用本机钥匙串、
-> 要读写本机文件，只能在 Mac 上执行。装好之后的所有连接都不需要再碰 Mac。
+> 要读写本机文件，只能在 Mac 上执行。
+
+**给其它 Mac 部署（不需要源码）**
+
+客户端内置了「上传成品」模式：只要 Windows 这边有 `dist/WinMacRemoteAgent.app`
+（从任意一台已构建的 Mac 拷过来即可，约 3 MB），在客户端点「初始化这台 Mac（SSH）」就会
+压缩上传、`chmod`、验签、装 LaunchAgent 并启动。目标机不需要仓库、Xcode 或 Rust。
+
+前提只有两条：目标 Mac 开启「远程登录」；首次仍需在该机批准一次录屏与辅助功能权限。
+
+> 全部机器共用同一份签名包（TCC 授权按 bundle id + 签名证书绑定）。
+> 该包为 arm64，Intel Mac 需要在 Intel 上单独构建。
 
 随后在“系统设置 → 隐私与安全性”里为 **WinMacRemoteAgent** 授予**屏幕与系统音频录制**和**辅助功能**。
 辅助功能没授权时，画面能看但键鼠不会生效，客户端 HUD 会显示 `MISSING ACCESSIBILITY PERMISSION`。
@@ -85,6 +96,9 @@ bash scripts/mac/install.sh
 bash scripts/mac/build-agent.sh                  # 自动沿用当前已安装 App 的签名身份
 bash scripts/mac/start-agent.sh --virtual-display always   # 显式重启，切换到新版本
 ```
+
+升级后把新的 `dist/WinMacRemoteAgent.app` 同步到 Windows 的 `dist/`，其它 Mac 就能通过
+客户端的「初始化这台 Mac」拿到同一版本（它们通常没有源码，无法本地构建）。
 
 `build-agent.sh` 的行为：
 - 在临时目录完整构建并签名、验签，通过后才用原子交换替换 `dist/WinMacRemoteAgent.app`；**构建或签名失败不会破坏当前可用的 App**。
