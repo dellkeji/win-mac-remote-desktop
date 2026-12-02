@@ -692,8 +692,20 @@ impl App {
         self.pending_display = 0;
         let has_password = host.password.as_deref().is_some_and(|p| !p.is_empty());
         if has_password && !host.username.is_empty() {
-            // 记住了凭据：直接连，日常使用不再输入。初始化只是可选的一次性动作，
-            // 不能作为"能不能直连"的条件，否则保存过凭据的设备每次都会再问一遍。
+            // 记住了凭据就不再问，但"从没成功连上过"的新机器要先初始化：
+            // 否则会直接握手超时（那台 Mac 上根本没有 agent 在监听）。
+            let first_time = !host.initialized;
+            if first_time {
+                self.begin(
+                    host.addr.clone(),
+                    host.username.clone(),
+                    host.password.clone().unwrap_or_default(),
+                    fingerprint,
+                    index,
+                    true,
+                );
+                return;
+            }
             self.connect(
                 host.addr.clone(),
                 host.username.clone(),
@@ -907,6 +919,7 @@ impl App {
         let status = net.status;
         let detail = net.detail.clone();
         let addr = net.host_addr.clone();
+        let mut reinit = false;
 
         egui::TopBottomPanel::top("session_top").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -947,6 +960,9 @@ impl App {
                         .clicked()
                     {
                         self.show_stats = !self.show_stats;
+                    }
+                    if !connected && ui.button("初始化这台 Mac（SSH）").clicked() {
+                        reinit = true;
                     }
                 });
             });
@@ -1054,10 +1070,15 @@ impl App {
                         egui::FontId::proportional(17.0),
                         egui::Color32::from_rgb(235, 238, 244),
                     );
+                    let hint = if detail.contains("握手超时") {
+                        "这台 Mac 上可能还没运行 agent。点右上角「初始化这台 Mac」用 SSH 部署。"
+                    } else {
+                        "失败会自动重试，也可以点左上角「断开」返回"
+                    };
                     painter.text(
                         card.center() + egui::vec2(0.0, 6.0),
                         egui::Align2::CENTER_CENTER,
-                        "失败会自动重试，也可以点左上角「断开」返回",
+                        hint,
                         egui::FontId::proportional(12.5),
                         egui::Color32::from_rgb(140, 148, 162),
                     );
@@ -1086,6 +1107,41 @@ impl App {
                 ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::Q));
             if quit {
                 self.teardown();
+            }
+        }
+        if reinit {
+            let host = self
+                .book
+                .hosts
+                .iter()
+                .position(|host| host.addr == addr)
+                .unwrap_or(usize::MAX);
+            let (username, password, fingerprint) = match self.book.hosts.get(host) {
+                Some(host) => (
+                    host.username.clone(),
+                    host.password.clone().unwrap_or_default(),
+                    host.fingerprint
+                        .as_deref()
+                        .and_then(|hex| Fingerprint::parse_hex(hex).ok()),
+                ),
+                None => (String::new(), String::new(), None),
+            };
+            if username.is_empty() || password.is_empty() {
+                self.error = Some("这台设备还没有保存用户名和密码，先在登录框里填写".to_owned());
+                if host != usize::MAX {
+                    self.dialog = Some(Dialog::Login {
+                        host,
+                        addr: addr.clone(),
+                        username,
+                        password: String::new(),
+                        remember: true,
+                        auto_init: true,
+                        error: None,
+                    });
+                }
+            } else {
+                self.teardown();
+                self.begin(addr.clone(), username, password, fingerprint, host, true);
             }
         }
     }
