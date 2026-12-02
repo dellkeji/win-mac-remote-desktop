@@ -75,6 +75,13 @@ impl Cli {
     }
 }
 
+/// 已提交但尚未被 Mac 确认的凭据。
+struct PendingCredentials {
+    addr: String,
+    username: String,
+    password: String,
+}
+
 /// 弹窗状态。
 enum Dialog {
     /// 新建或编辑一台机器。
@@ -249,6 +256,7 @@ struct App {
     my_fingerprint: String,
     show_fingerprint: bool,
     provision: Option<Provision>,
+    pending_save: Option<PendingCredentials>,
 }
 
 impl App {
@@ -289,6 +297,7 @@ impl App {
             my_fingerprint,
             show_fingerprint: false,
             provision: None,
+            pending_save: None,
         };
         // 命令行直连
         if let Some(addr) = cli.addr {
@@ -423,12 +432,17 @@ impl App {
         fingerprint: Option<Fingerprint>,
         remember_password: bool,
     ) {
-        let parsed: SocketAddr = match addr.parse() {
+        let addr = match hosts::normalize_address(&addr) {
+            Ok(addr) => addr,
+            Err(reason) => {
+                self.error = Some(reason);
+                return;
+            }
+        };
+        let parsed: SocketAddr = match resolve_address(&addr) {
             Ok(parsed) => parsed,
-            Err(_) => {
-                self.error = Some(format!(
-                    "地址格式应为 IP:端口，例如 192.168.1.10:40443（收到 {addr}）"
-                ));
+            Err(reason) => {
+                self.error = Some(reason);
                 return;
             }
         };
@@ -506,6 +520,19 @@ impl App {
                     net.generation = generation;
                     net.detail = "已连接".to_owned();
                     net.status = Some(StatusReport::Ok);
+                    if let Some(pending) = self.pending_save.take() {
+                        if let Some(host) = self
+                            .book
+                            .hosts
+                            .iter_mut()
+                            .find(|host| host.addr == pending.addr)
+                        {
+                            host.username = pending.username;
+                            host.password = Some(pending.password);
+                            host.remember_password = true;
+                            let _ = self.book.save();
+                        }
+                    }
                     if let Some(session) = self.session.as_mut() {
                         session.sent = SentInputs::default();
                         session.last_mouse = None;
@@ -546,7 +573,16 @@ impl App {
                 }
                 NetEvent::AuthFailed(reason) => {
                     // Mac 端设了密码才会走到这里：弹密码框重新输入。
+                    self.pending_save = None;
                     let addr = net.host_addr.clone();
+                    // 已保存的密码被 Mac 拒绝，说明它过期或错了：清掉，避免下次再自动用错密码连。
+                    if let Some(host) = self.book.hosts.iter_mut().find(|host| host.addr == addr) {
+                        if host.password.is_some() {
+                            host.password = None;
+                            host.remember_password = false;
+                            let _ = self.book.save();
+                        }
+                    }
                     let restarted_with_password = matches!(&reason[..], r if r.contains("密码"));
                     if restarted_with_password {
                         let host_index = self
@@ -680,8 +716,9 @@ impl App {
         }
         self.pending_display = 0;
         let has_password = host.password.as_deref().is_some_and(|p| !p.is_empty());
-        if host.initialized && has_password && !host.username.is_empty() {
-            // 初始化过且记住了凭据：直接连，日常使用不再输入。
+        if has_password && !host.username.is_empty() {
+            // 记住了凭据：直接连，日常使用不再输入。初始化只是可选的一次性动作，
+            // 不能作为"能不能直连"的条件，否则保存过凭据的设备每次都会再问一遍。
             self.connect(
                 host.addr.clone(),
                 host.username.clone(),
@@ -971,13 +1008,41 @@ impl App {
                     }
                 }
                 if !connected {
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        format!("{detail}\n\n等待重连…（Ctrl+Alt+Q 退出会话）"),
-                        egui::FontId::proportional(18.0),
-                        egui::Color32::from_gray(200),
+                    // 连接建立前：画一张居中的状态卡片，而不是整屏黑底上的一行字。
+                    let card =
+                        egui::Rect::from_center_size(rect.center(), egui::vec2(380.0, 150.0));
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        card,
+                        egui::CornerRadius::same(16),
+                        egui::Color32::from_rgb(28, 32, 40),
                     );
+                    painter.text(
+                        card.center() + egui::vec2(0.0, -26.0),
+                        egui::Align2::CENTER_CENTER,
+                        &detail,
+                        egui::FontId::proportional(17.0),
+                        egui::Color32::from_rgb(235, 238, 244),
+                    );
+                    painter.text(
+                        card.center() + egui::vec2(0.0, 6.0),
+                        egui::Align2::CENTER_CENTER,
+                        "失败会自动重试，也可以点左上角「断开」返回",
+                        egui::FontId::proportional(12.5),
+                        egui::Color32::from_rgb(140, 148, 162),
+                    );
+                    // 简单的转圈提示：用时间驱动一段弧线，表示仍在工作。
+                    let t = ui.input(|i| i.time) as f32;
+                    let center = card.center() + egui::vec2(0.0, 44.0);
+                    for k in 0..8 {
+                        let a = t * 5.0 + k as f32 * std::f32::consts::TAU / 8.0;
+                        let alpha = 40 + (k * 26) as u8;
+                        painter.circle_filled(
+                            center + egui::vec2(a.cos(), a.sin()) * 10.0,
+                            2.2,
+                            egui::Color32::from_rgba_unmultiplied(120, 160, 255, alpha),
+                        );
+                    }
                 }
                 if connected {
                     self.handle_remote_input(ctx, image_rect);
@@ -1284,6 +1349,21 @@ fn host_row(ui: &mut egui::Ui, host: &hosts::Host, selected: bool) -> egui::Resp
     response
 }
 
+/// 把 `主机:端口` 解析成套接字地址；主机可以是 IP，也可以是 `.local` 之类的名称。
+fn resolve_address(addr: &str) -> Result<SocketAddr, String> {
+    use std::net::ToSocketAddrs;
+    let mut candidates = addr
+        .to_socket_addrs()
+        .map_err(|error| format!("无法解析地址 {addr}：{error}"))?;
+    // 优先 IPv4：局域网里通常只有 IPv4 可达。
+    let all: Vec<SocketAddr> = candidates.by_ref().collect();
+    all.iter()
+        .copied()
+        .find(SocketAddr::is_ipv4)
+        .or_else(|| all.first().copied())
+        .ok_or_else(|| format!("无法解析地址：{addr}"))
+}
+
 /// 密码输入框：与普通输入框同样外观，但内容遮蔽。
 fn password_input(ui: &mut egui::Ui, value: &mut String, hint: &str) -> egui::Response {
     ui.add(
@@ -1582,8 +1662,8 @@ impl App {
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
                         if ui.add(primary_button("保存")).clicked() {
-                            let trimmed = addr.trim().to_owned();
-                            if trimmed.parse::<SocketAddr>().is_ok() {
+                            let normalized = hosts::normalize_address(&addr);
+                            if let Ok(trimmed) = normalized.clone() {
                                 let mut host =
                                     hosts::Host::new(name.trim().to_owned(), trimmed.clone());
                                 if let Some(existing) = index.and_then(|i| self.book.hosts.get(i)) {
@@ -1599,8 +1679,8 @@ impl App {
                                 let _ = self.book.save();
                                 self.selected = Some(saved);
                                 close = true;
-                            } else {
-                                self.error = Some("地址格式应为 IP:端口".to_owned());
+                            } else if let Err(reason) = normalized {
+                                self.error = Some(reason);
                                 close = true;
                             }
                         }
@@ -1691,14 +1771,14 @@ impl App {
                         .get(host)
                         .and_then(|h| h.fingerprint.as_deref())
                         .and_then(|hex| Fingerprint::parse_hex(hex).ok());
-                    if host != usize::MAX && remember {
-                        if let Some(existing) = self.book.hosts.get_mut(host) {
-                            existing.username = username.clone();
-                            existing.password = Some(password.clone());
-                            existing.remember_password = true;
-                            let _ = self.book.save();
-                        }
-                    }
+                    // 凭据先放在"待确认"里，连接成功（密码被 Mac 接受）后才写入地址簿；
+                    // 否则输错一次就会被永久记住，之后每次点设备都用错误密码自动连。
+                    self.pending_save =
+                        (host != usize::MAX && remember).then(|| PendingCredentials {
+                            addr: addr.clone(),
+                            username: username.clone(),
+                            password: password.clone(),
+                        });
                     self.begin(addr, username, password, fingerprint, host, auto_init);
                 } else if !close {
                     self.dialog = Some(Dialog::Login {

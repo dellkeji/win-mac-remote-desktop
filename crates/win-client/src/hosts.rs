@@ -3,6 +3,76 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// 服务默认端口：用户只需要输入机器地址，端口由程序补全。
+pub const DEFAULT_PORT: u16 = 40443;
+
+/// 把用户输入规范成 `主机:端口`。
+///
+/// 接受：`192.168.1.10`、`192.168.1.10:40443`、`mac-studio.local`、`[::1]`、`[::1]:40443`。
+/// 没写端口就补默认端口；去掉两端空白和误输入的 `http://` 之类前缀。
+/// 无法识别时返回错误说明，供界面直接显示。
+pub fn normalize_address(input: &str) -> Result<String, String> {
+    let mut text = input.trim();
+    for prefix in [
+        "tcp://", "udp://", "quic://", "http://", "https://", "ssh://",
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest;
+        }
+    }
+    let text = text.trim_end_matches('/').trim();
+    if text.is_empty() {
+        return Err("请输入机器的 IP 地址".to_owned());
+    }
+    if text.chars().any(|c| c.is_whitespace()) {
+        return Err("地址里不能有空格".to_owned());
+    }
+
+    // IPv6 带方括号：[::1] 或 [::1]:40443
+    if let Some(rest) = text.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| "IPv6 地址缺少右方括号".to_owned())?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("不是有效的 IPv6 地址：{host}"));
+        }
+        return match tail.strip_prefix(':') {
+            None if tail.is_empty() => Ok(format!("[{host}]:{DEFAULT_PORT}")),
+            Some(port) => parse_port(port).map(|port| format!("[{host}]:{port}")),
+            None => Err(format!("地址格式不对：{input}")),
+        };
+    }
+    // 裸 IPv6（含多个冒号）：补方括号和默认端口
+    if text.matches(':').count() > 1 {
+        return match text.parse::<std::net::Ipv6Addr>() {
+            Ok(_) => Ok(format!("[{text}]:{DEFAULT_PORT}")),
+            Err(_) => Err("IPv6 地址请用方括号写成 [地址]:端口".to_owned()),
+        };
+    }
+
+    let (host, port) = match text.split_once(':') {
+        Some((host, port)) => (host, parse_port(port)?),
+        None => (text, DEFAULT_PORT),
+    };
+    if host.is_empty() {
+        return Err("缺少主机地址".to_owned());
+    }
+    let valid_host = host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_');
+    if !valid_host {
+        return Err(format!("主机地址里有不能识别的字符：{host}"));
+    }
+    Ok(format!("{host}:{port}"))
+}
+
+fn parse_port(text: &str) -> Result<u16, String> {
+    match text.parse::<u16>() {
+        Ok(0) | Err(_) => Err(format!("端口应是 1–65535 的数字：{text}")),
+        Ok(port) => Ok(port),
+    }
+}
+
 /// 配置目录：与旧版客户端保持一致，避免换目录后本机身份变化、
 /// 导致 Mac 端原有的客户端指纹授权失效。
 pub fn config_dir() -> PathBuf {
@@ -112,6 +182,73 @@ impl HostBook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_gets_default_port() {
+        assert_eq!(
+            normalize_address("192.168.1.10").unwrap(),
+            "192.168.1.10:40443"
+        );
+        assert_eq!(
+            normalize_address("  192.168.1.10  ").unwrap(),
+            "192.168.1.10:40443"
+        );
+        assert_eq!(
+            normalize_address("mac-studio.local").unwrap(),
+            "mac-studio.local:40443"
+        );
+    }
+
+    #[test]
+    fn explicit_port_is_kept() {
+        assert_eq!(
+            normalize_address("192.168.1.10:40443").unwrap(),
+            "192.168.1.10:40443"
+        );
+        assert_eq!(
+            normalize_address("10.0.0.5:50000").unwrap(),
+            "10.0.0.5:50000"
+        );
+    }
+
+    #[test]
+    fn scheme_prefix_and_trailing_slash_are_removed() {
+        assert_eq!(
+            normalize_address("quic://10.0.0.5/").unwrap(),
+            "10.0.0.5:40443"
+        );
+        assert_eq!(
+            normalize_address("http://10.0.0.5:50000").unwrap(),
+            "10.0.0.5:50000"
+        );
+    }
+
+    #[test]
+    fn ipv6_is_supported_with_and_without_brackets() {
+        assert_eq!(normalize_address("::1").unwrap(), "[::1]:40443");
+        assert_eq!(normalize_address("[::1]").unwrap(), "[::1]:40443");
+        assert_eq!(
+            normalize_address("[fe80::1]:50000").unwrap(),
+            "[fe80::1]:50000"
+        );
+    }
+
+    #[test]
+    fn bad_addresses_report_a_reason() {
+        for bad in [
+            "",
+            "   ",
+            "10.0.0.5:0",
+            "10.0.0.5:99999",
+            "10.0.0.5:abc",
+            "a b",
+            ":40443",
+            "[::1",
+            "ho$t",
+        ] {
+            assert!(normalize_address(bad).is_err(), "应拒绝：{bad:?}");
+        }
+    }
 
     #[test]
     fn upsert_replaces_same_address_and_keeps_order() {

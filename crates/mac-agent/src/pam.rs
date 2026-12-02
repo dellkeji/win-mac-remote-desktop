@@ -183,6 +183,11 @@ mod imp {
             unsafe {
                 (api.pam_end)(handle, result);
             }
+            // 诊断：只记录服务名和返回码，绝不记录用户名或密码。
+            // 返回码 9 = 认证错误（密码不对）；其他值通常表示后端不可用，二者要能区分。
+            if result != PAM_SUCCESS {
+                eprintln!("[pam] 服务 {service:?} 拒绝，返回码 {result}");
+            }
             // 服务名不存在时 pam_start 会失败；能跑到这里就说明这组配置可用。
             return Ok(result == PAM_SUCCESS);
         }
@@ -200,6 +205,23 @@ mod tests {
         // 空输入必须直接失败，且不能真的去调用认证栈。
         assert!(!super::authenticate("", "").unwrap_or(false));
         assert!(!super::authenticate("someone", "").unwrap_or(false));
+    }
+
+    /// 对真实存在的账户用必然错误的密码，确认 PAM 返回的是"密码错"而不是"后端不可用"。
+    /// 只在显式设置 WMR_TEST_REAL_USER 时运行，避免在别人机器上误触账户锁定策略。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_user_with_wrong_password_is_auth_error_not_backend_error() {
+        let Some(user) = std::env::var_os("WMR_TEST_REAL_USER") else {
+            return;
+        };
+        let user = user.to_string_lossy().into_owned();
+        let result = super::authenticate(&user, "wmr-definitely-wrong-password-9xq");
+        assert_eq!(
+            result,
+            Ok(false),
+            "真实账户 + 错密码应干净地返回拒绝：{result:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]

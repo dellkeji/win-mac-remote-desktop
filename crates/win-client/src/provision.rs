@@ -117,10 +117,18 @@ pub async fn run(
 
 /// 一次完整的远程初始化。返回给用户看的简短结果。
 /// 主机名可能被传成 `IP:端口`，这里只取主机部分；SSH 固定走 22 端口。
+/// 兼容 `[::1]:40443`（去掉方括号）和不带端口的写法。
 fn ssh_host(address: &str) -> &str {
+    if let Some(rest) = address.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return host;
+        }
+    }
     address
         .rsplit_once(':')
-        .filter(|(host, port)| !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+        .filter(|(host, port)| {
+            !host.is_empty() && !host.contains(':') && port.chars().all(|c| c.is_ascii_digit())
+        })
         .map(|(host, _)| host)
         .unwrap_or(address)
 }
@@ -203,6 +211,15 @@ pub fn spawn_provision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_host_strips_port_and_brackets() {
+        assert_eq!(ssh_host("192.168.1.10:40443"), "192.168.1.10");
+        assert_eq!(ssh_host("192.168.1.10"), "192.168.1.10");
+        assert_eq!(ssh_host("mac-studio.local:40443"), "mac-studio.local");
+        assert_eq!(ssh_host("[::1]:40443"), "::1");
+        assert_eq!(ssh_host("::1"), "::1");
+    }
 
     #[test]
     fn unreachable_host_fails_with_actionable_message() {
