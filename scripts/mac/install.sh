@@ -8,8 +8,8 @@
 # 而构建签名需要本机钥匙串授权、且要读写本机文件，只能在本机执行。
 #
 # 用法：
-#   ./install.sh                 首次安装（沿用已有签名身份，认证方式默认用系统账户密码）
-#   ./install.sh --rebuild       强制重新构建
+#   ./install.sh                 构建并安装（认证方式默认用系统账户密码）
+#   ./install.sh --no-build      跳过构建，直接安装现有 App
 #   AUTH=password ./install.sh   改用独立远程账号（需再运行 set-password.sh 设置）
 #   AUTH=allowlist ./install.sh  改用客户端证书白名单
 set -euo pipefail
@@ -17,8 +17,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 CONFIG_DIR="$HOME/.config/win-mac-remote"
 AUTH_FILE="$CONFIG_DIR/auth"
-REBUILD=false
-[[ "${1:-}" == "--rebuild" ]] && REBUILD=true
+SKIP_BUILD=false
+case "${1:-}" in
+  --no-build) SKIP_BUILD=true ;;
+  "" | --rebuild) ;;
+  *) echo "未知参数：$1" >&2; exit 1 ;;
+esac
 
 fail() {
   echo "错误：$*" >&2
@@ -27,13 +31,14 @@ fail() {
 
 [[ "$(uname -s)" == Darwin ]] || fail "本脚本只能在 macOS 上运行"
 
-echo "==> 1/4 检查安装包"
-if [[ "$REBUILD" == true || ! -d "$ROOT/dist/WinMacRemoteAgent.app" ]]; then
-  bash "$ROOT/scripts/mac/build-agent.sh"
-else
+echo "==> 1/4 构建并签名"
+if [[ "$SKIP_BUILD" == true ]]; then
   codesign --verify --deep --strict "$ROOT/dist/WinMacRemoteAgent.app" \
-    || fail "已安装的 App 签名无效；请运行 ./install.sh --rebuild 重建，或先修复钥匙串"
-  echo "已存在可用的 App，跳过构建（需要强制重建请加 --rebuild）"
+    || fail "已安装的 App 签名无效；去掉 --no-build 重新构建"
+  echo "按要求跳过构建"
+else
+  # 默认总是重建：源码更新后跳过构建会让人以为已经升级，实际仍是旧二进制。
+  bash "$ROOT/scripts/mac/build-agent.sh"
 fi
 
 echo "==> 2/4 配置认证方式"
