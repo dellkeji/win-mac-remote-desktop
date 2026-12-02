@@ -299,7 +299,11 @@ pub async fn provision_with_bundle(
         archive.len() as f64 / 1_048_576.0
     ));
 
-    const PREPARE: &str = r#"mkdir -p "$HOME/win-mac-remote" && cd "$HOME/win-mac-remote" && base64 -d | tar xzf - && echo "[init] 文件已上传""#;
+    // Windows 上打包时文件没有可执行位，解出来必须补上，否则 start-agent.sh 会判定 agent 不可执行。
+    const PREPARE: &str = r#"mkdir -p "$HOME/win-mac-remote" && cd "$HOME/win-mac-remote" && base64 -d | tar xzf - \
+  && chmod 755 dist/WinMacRemoteAgent.app/Contents/MacOS/* \
+  && chmod 755 scripts/mac/*.sh \
+  && echo "[init] 文件已上传并设置可执行位""#;
     let encoded = base64_encode(&archive);
     let upload = run(
         host,
