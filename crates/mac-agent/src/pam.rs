@@ -19,8 +19,12 @@ mod imp {
     const PAM_SUCCESS: c_int = 0;
     const PAM_PROMPT_ECHO_OFF: c_int = 1;
     const PAM_PROMPT_ECHO_ON: c_int = 2;
-    /// 系统里这类"只做密码校验"的服务名；按顺序尝试。
-    const SERVICES: [&str; 3] = ["checkpw", "login", "screensaver"];
+    /// 依次尝试的 PAM 服务名。
+    ///
+    /// 实测（macOS 26）：`checkpw` 与 `screensaver` 的 auth 栈不会调用会话函数，
+    /// 直接失败；只有 `login` 会正常索取密码。所以 `login` 必须排在第一位，
+    /// 且某个服务失败后要继续尝试下一个，不能提前返回。
+    const SERVICES: [&str; 2] = ["login", "checkpw"];
 
     type PamHandle = *mut c_void;
     type ConvFn = unsafe extern "C" fn(
@@ -131,18 +135,45 @@ mod imp {
             return 19; // PAM_CONV_ERR
         }
         let context = &*(data as *const Context);
-        let responses = std::slice::from_raw_parts_mut(*responses, count as usize);
-        for (index, slot) in responses.iter_mut().enumerate() {
+        // 契约：应答数组必须由会话函数 malloc 出来再赋给 *responses。
+        // 直接写 PAM 传进来的空指针会让它读到无效内存，表现为"密码永远不对"。
+        let array = malloc(std::mem::size_of::<PamResponse>() * count as usize) as *mut PamResponse;
+        if array.is_null() {
+            return 19; // PAM_CONV_ERR
+        }
+        for index in 0..count as usize {
+            let slot = array.add(index);
             let message = *messages.add(index);
-            if message.is_null() {
-                continue;
-            }
-            slot.resp = match (*message).msg_style {
-                PAM_PROMPT_ECHO_OFF => duplicate(&context.password),
-                PAM_PROMPT_ECHO_ON => duplicate(&context.username),
-                _ => ptr::null_mut(),
+            let answer = if message.is_null() {
+                ptr::null_mut()
+            } else {
+                match (*message).msg_style {
+                    PAM_PROMPT_ECHO_OFF => duplicate(&context.password),
+                    PAM_PROMPT_ECHO_ON => duplicate(&context.username),
+                    _ => ptr::null_mut(),
+                }
             };
-            slot.resp_retcode = 0;
+            ptr::write(
+                slot,
+                PamResponse {
+                    resp: answer,
+                    resp_retcode: 0,
+                },
+            );
+        }
+        *responses = array;
+        if std::env::var_os("WMR_PAM_DEBUG").is_some() {
+            let styles: Vec<c_int> = (0..count as usize)
+                .map(|i| {
+                    let message = *messages.add(i);
+                    if message.is_null() {
+                        -1
+                    } else {
+                        (*message).msg_style
+                    }
+                })
+                .collect();
+            eprintln!("[pam] 应答提示 {count} 个，类型 {styles:?}");
         }
         PAM_SUCCESS
     }
@@ -164,6 +195,7 @@ mod imp {
         };
 
         let mut last_error = String::new();
+        let mut started = false;
         for service in SERVICES {
             let service = CString::new(service).expect("服务名固定");
             let mut handle: PamHandle = ptr::null_mut();
@@ -179,19 +211,26 @@ mod imp {
                 last_error = format!("pam_start 失败：{status}");
                 continue;
             }
+            started = true;
             let result = unsafe { (api.pam_authenticate)(handle, 0) };
             unsafe {
                 (api.pam_end)(handle, result);
             }
-            // 诊断：只记录服务名和返回码，绝不记录用户名或密码。
-            // 返回码 9 = 认证错误（密码不对）；其他值通常表示后端不可用，二者要能区分。
-            if result != PAM_SUCCESS {
-                eprintln!("[pam] 服务 {service:?} 拒绝，返回码 {result}");
+            if result == PAM_SUCCESS {
+                return Ok(true);
             }
-            // 服务名不存在时 pam_start 会失败；能跑到这里就说明这组配置可用。
-            return Ok(result == PAM_SUCCESS);
+            // 诊断：只记录服务名和返回码，绝不记录用户名或密码。
+            eprintln!("[pam] 服务 {service:?} 拒绝，返回码 {result}");
+            last_error = format!("服务 {service:?} 返回 {result}");
+            // 继续尝试下一个服务：不同 macOS 版本上可用的服务不一样。
         }
-        Err(last_error)
+        // 服务能正常启动、只是拒绝了这组凭据 —— 这是明确的"密码不对"。
+        // 只有连一个服务都起不来时，才是后端不可用。
+        if started {
+            Ok(false)
+        } else {
+            Err(last_error)
+        }
     }
 }
 
