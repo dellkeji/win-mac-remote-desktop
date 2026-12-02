@@ -26,7 +26,6 @@ use std::collections::BTreeSet;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use tokio::sync::watch;
 use transport::{Identity, Session};
@@ -264,39 +263,21 @@ struct HelperHandle {
     status: watch::Receiver<StatusReport>,
 }
 
-/// 忙时拒绝新控制会话；持有者退出/取消/展开 panic 时自动释放。
-struct ControlLease(Arc<AtomicBool>);
-
-impl ControlLease {
-    fn try_acquire(busy: &Arc<AtomicBool>) -> Option<Self> {
-        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| Self(busy.clone()))
-    }
-}
-
-impl Drop for ControlLease {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-/// 只记录本控制会话已发送的 Mac 键码和左/右/中键。
-/// Drop 先将全部抬起命令放进助手 FIFO，最后才由字段 Drop 交还控制权。
+/// 记录本会话已发送的 Mac 键码和左/右/中键。
+/// 允许多个客户端同时操作，所以每个会话只负责抬起自己按下的键，
+/// Drop 时把抬起命令放进助手 FIFO，不会影响其他会话。
 struct HeldState {
     commands: std_mpsc::Sender<String>,
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
-    _lease: ControlLease,
 }
 
 impl HeldState {
-    fn new(commands: std_mpsc::Sender<String>, lease: ControlLease) -> Self {
+    fn new(commands: std_mpsc::Sender<String>) -> Self {
         Self {
             commands,
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
-            _lease: lease,
         }
     }
 
@@ -562,7 +543,6 @@ async fn main() -> Result<()> {
         }
     };
     eprintln!("监听 {bind}");
-    let busy = Arc::new(AtomicBool::new(false));
 
     loop {
         let session = match transport::accept(&endpoint).await {
@@ -572,16 +552,11 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
-        let Some(lease) = ControlLease::try_acquire(&busy) else {
-            eprintln!("拒绝新控制连接（已有会话）：{}", session.peer_addr());
-            session.close("busy: another control session is active");
-            continue;
-        };
-        eprintln!("客户端已连接：{}", session.peer_addr());
+        // 允许多个客户端同时连接和操作；每个会话各自维护按下的键，断开时只抬起自己的。
+        eprintln!("客户端已连接：{}（当前会话数 +1）", session.peer_addr());
         helper.request_keyframe();
         let handle = helper.handle();
-        // 在 spawn 前创建，任务尚未轮询就取消也能释放控制权。
-        let held = HeldState::new(handle.commands.clone(), lease);
+        let held = HeldState::new(handle.commands.clone());
         let width = options.width;
         let height = options.height;
         let password = password.clone();
@@ -811,28 +786,32 @@ mod tests {
         )
     }
 
-    fn held_state() -> (HeldState, std_mpsc::Receiver<String>, Arc<AtomicBool>) {
+    fn held_state() -> (HeldState, std_mpsc::Receiver<String>) {
         let (commands, received) = std_mpsc::channel();
-        let busy = Arc::new(AtomicBool::new(false));
-        let lease = ControlLease::try_acquire(&busy).unwrap();
-        (HeldState::new(commands, lease), received, busy)
+        (HeldState::new(commands), received)
     }
 
+    /// 多客户端同时操作：两个会话各自记账，互不干扰。
     #[test]
-    fn busy_lease_rejects_second_controller_and_recovers() {
-        let busy = Arc::new(AtomicBool::new(false));
-        let first = ControlLease::try_acquire(&busy).unwrap();
-        assert!(ControlLease::try_acquire(&busy).is_none());
+    fn two_sessions_release_only_their_own_keys() {
+        let (mut first, received_first) = held_state();
+        let (mut second, received_second) = held_state();
+        first.key(55, true).unwrap();
+        second.key(8, true).unwrap();
         drop(first);
-        let second = ControlLease::try_acquire(&busy).unwrap();
-        assert!(busy.load(Ordering::Acquire));
-        drop(second);
-        assert!(!busy.load(Ordering::Acquire));
+        // 第一个会话断开只抬起自己的键，不能碰第二个会话的键。
+        assert_eq!(
+            received_first.try_iter().collect::<Vec<_>>(),
+            ["vk 55 1", "vk 55 0"]
+        );
+        assert_eq!(received_second.try_iter().collect::<Vec<_>>(), ["vk 8 1"]);
+        second.key(8, false).unwrap();
+        assert_eq!(received_second.try_iter().collect::<Vec<_>>(), ["vk 8 0"]);
     }
 
     #[test]
     fn held_drop_releases_only_remaining_keys_and_supported_buttons() {
-        let (mut held, received, busy) = held_state();
+        let (mut held, received) = held_state();
         held.key(55, true).unwrap();
         held.key(55, true).unwrap(); // 重复按下只需清理一次。
         held.key(8, true).unwrap();
@@ -844,12 +823,10 @@ mod tests {
         held.button(MouseButton::Back, true).unwrap();
         held.button(MouseButton::Forward, true).unwrap();
         held.button(MouseButton::Right, false).unwrap();
-        assert!(ControlLease::try_acquire(&busy).is_none());
         let commands = held.commands.clone();
         drop(held);
-        // 交还控制权时，旧会话清理已全部进入同一 FIFO，新按下只能排在其后。
-        let next = ControlLease::try_acquire(&busy).unwrap();
-        let mut next_held = HeldState::new(commands, next);
+        // 清理命令全部进入同一 FIFO，后续会话的按键只能排在其后。
+        let mut next_held = HeldState::new(commands);
         next_held.key(8, true).unwrap();
         assert_eq!(
             received.try_iter().collect::<Vec<_>>(),
@@ -864,7 +841,7 @@ mod tests {
 
     #[test]
     fn mapped_input_tracks_mac_keycode() {
-        let (mut held, received, _) = held_state();
+        let (mut held, received) = held_state();
         apply_input(
             InputEvent::Key {
                 code: 0x1D,
@@ -885,25 +862,23 @@ mod tests {
 
     #[test]
     fn held_state_cleans_up_on_error_and_panic() {
-        let (mut held, received, busy) = held_state();
+        let (mut held, received) = held_state();
         let result: Result<()> = (move || {
             held.key(8, true)?;
             bail!("模拟会话错误")
         })();
         assert!(result.is_err());
-        assert!(!busy.load(Ordering::Acquire));
         assert_eq!(
             received.try_iter().collect::<Vec<_>>(),
             ["vk 8 1", "vk 8 0"]
         );
 
-        let (mut held, received, busy) = held_state();
+        let (mut held, received) = held_state();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             held.button(MouseButton::Middle, true).unwrap();
             panic!("模拟会话 panic");
         }));
         assert!(result.is_err());
-        assert!(!busy.load(Ordering::Acquire));
         assert_eq!(
             received.try_iter().collect::<Vec<_>>(),
             ["mclick 1", "mclick 0"]
@@ -912,7 +887,7 @@ mod tests {
 
     #[tokio::test]
     async fn held_state_cleans_up_when_task_is_cancelled() {
-        let (mut held, received, busy) = held_state();
+        let (mut held, received) = held_state();
         let ready = Arc::new(tokio::sync::Notify::new());
         let notify = ready.clone();
         let task = tokio::spawn(async move {
@@ -925,7 +900,6 @@ mod tests {
         ready.notified().await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert!(!busy.load(Ordering::Acquire));
         assert_eq!(
             received.try_iter().collect::<Vec<_>>(),
             ["vk 55 1", "click 1", "vk 55 0", "click 0"]
@@ -934,11 +908,9 @@ mod tests {
 
     #[test]
     fn held_state_cleans_up_when_unpolled_future_is_dropped() {
-        let (held, received, busy) = held_state();
+        let (held, received) = held_state();
         let future = async move { drop(held) };
-        assert!(busy.load(Ordering::Acquire));
         drop(future);
-        assert!(!busy.load(Ordering::Acquire));
         assert!(received.try_iter().next().is_none());
     }
 
@@ -1090,7 +1062,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrong_password_closes_without_input_and_releases_lease() {
+    async fn wrong_password_closes_without_input() {
         let server_id = Identity::generate("mac-agent").unwrap();
         let client_id = Identity::generate("win-client").unwrap();
         let endpoint =
@@ -1110,9 +1082,7 @@ mod tests {
             status,
         };
 
-        let busy = Arc::new(AtomicBool::new(false));
-        let lease = ControlLease::try_acquire(&busy).unwrap();
-        let held = HeldState::new(commands, lease);
+        let held = HeldState::new(commands);
         let check = PasswordCheck {
             salt_hex_ascii: *b"00112233445566778899aabbccddeeff",
             expected: decode_hex::<32>(
@@ -1159,7 +1129,6 @@ mod tests {
         assert!(closed.is_err(), "密码错误后必须关闭连接");
 
         server.await.unwrap();
-        assert!(!busy.load(Ordering::Acquire), "控制租约必须释放");
         assert!(
             received.try_iter().next().is_none(),
             "认证通过前不能注入任何输入"
