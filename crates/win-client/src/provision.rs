@@ -116,12 +116,22 @@ pub async fn run(
 }
 
 /// 一次完整的远程初始化。返回给用户看的简短结果。
+/// 主机名可能被传成 `IP:端口`，这里只取主机部分；SSH 固定走 22 端口。
+fn ssh_host(address: &str) -> &str {
+    address
+        .rsplit_once(':')
+        .filter(|(host, port)| !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+        .map(|(host, _)| host)
+        .unwrap_or(address)
+}
+
 pub async fn provision(
-    host: &str,
+    address: &str,
     username: &str,
     password: &str,
     on_line: impl FnMut(&str),
 ) -> Result<String> {
+    let host = ssh_host(address);
     const PROBE: &str =
         "test -d \"$HOME/win-mac-remote/scripts/mac\" && echo READY || echo MISSING";
     let probe = run(host, 22, username, password, PROBE, None, |_| {}).await?;
