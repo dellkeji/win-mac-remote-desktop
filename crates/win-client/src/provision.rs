@@ -330,6 +330,58 @@ bash "$HOME/win-mac-remote/scripts/mac/install.sh" --no-build
     Ok("已上传并安装".to_owned())
 }
 
+/// 诊断用：只读地收集目标机的关键状态，不修改任何东西。
+pub async fn diagnose(
+    address: &str,
+    username: &str,
+    password: &str,
+    mut on_line: impl FnMut(&str),
+) -> Result<String> {
+    const REPORT: &str = r#"echo "== 进程"
+pgrep -fl "MacOS/remote-agent" || echo "  （没有 agent 在运行）"
+echo "== 认证配置"
+cat "$HOME/.config/win-mac-remote/auth" 2>/dev/null || echo "  （未配置，走客户端证书白名单）"
+echo "== 可执行位"
+ls -l "$HOME/win-mac-remote/dist/WinMacRemoteAgent.app/Contents/MacOS" 2>/dev/null | tail -2
+echo "== 显示与权限"
+system_profiler SPDisplaysDataType 2>/dev/null | grep -E "Resolution|Online" | head -4
+echo "== 日志（最后 30 行）"
+tail -n 30 "$HOME/Library/Logs/remote-agent/agent.log" 2>/dev/null | cut -c1-200
+"#;
+    let host = ssh_host(address);
+    let output = run(host, 22, username, password, REPORT, None, &mut on_line).await?;
+    if output.code != 0 {
+        bail!("诊断命令返回 {}", output.code);
+    }
+    Ok("诊断完成".to_owned())
+}
+
+/// 在后台线程里跑一条诊断命令。
+pub fn spawn_diagnose(
+    host: String,
+    username: String,
+    password: String,
+    lines: std::sync::mpsc::Sender<String>,
+    result: std::sync::mpsc::Sender<Result<String>>,
+) {
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = result.send(Err(anyhow!("创建运行时失败：{error}")));
+                return;
+            }
+        };
+        let outcome = runtime.block_on(diagnose(&host, &username, &password, |line| {
+            let _ = lines.send(line.to_owned());
+        }));
+        let _ = result.send(outcome);
+    });
+}
+
 fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);

@@ -155,7 +155,14 @@ impl Default for SessionView {
 }
 
 /// 正在进行的远程初始化：SSH 跑脚本，日志实时显示。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProvisionKind {
+    Init,
+    Diagnose,
+}
+
 struct Provision {
+    kind: ProvisionKind,
     lines: mpsc::Receiver<String>,
     result: mpsc::Receiver<Result<String>>,
     log: Vec<String>,
@@ -324,6 +331,7 @@ impl App {
             result_tx,
         );
         self.provision = Some(Provision {
+            kind: ProvisionKind::Init,
             lines: line_rx,
             result: result_rx,
             log: vec!["[init] 通过 SSH 连接 Mac…".to_owned()],
@@ -364,41 +372,46 @@ impl App {
             return;
         };
         let running = provision.running();
+        let diagnostic = provision.kind == ProvisionKind::Diagnose;
         let mut connect_anyway = false;
         let mut dismiss = false;
-        egui::Window::new("正在初始化 Mac")
-            .collapsible(false)
-            .resizable(true)
-            .default_width(720.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                if running {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("正在通过 SSH 构建并启动服务，可能需要 1–2 分钟…");
-                    });
-                }
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .max_height(320.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for line in &provision.log {
-                            ui.monospace(line);
-                        }
-                    });
-                ui.separator();
+        egui::Window::new(if diagnostic {
+            "诊断信息"
+        } else {
+            "正在初始化 Mac"
+        })
+        .collapsible(false)
+        .resizable(true)
+        .default_width(720.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            if running {
                 ui.horizontal(|ui| {
-                    if !running {
-                        if ui.button("仍然连接").clicked() {
-                            connect_anyway = true;
-                        }
-                        if ui.button("关闭").clicked() {
-                            dismiss = true;
-                        }
+                    ui.spinner();
+                    ui.label("正在通过 SSH 构建并启动服务，可能需要 1–2 分钟…");
+                });
+            }
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for line in &provision.log {
+                        ui.monospace(line);
                     }
                 });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if !running {
+                    if ui.button("仍然连接").clicked() {
+                        connect_anyway = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        dismiss = true;
+                    }
+                }
             });
+        });
         if connect_anyway {
             if let Some(done) = self.provision.take() {
                 self.connect(
@@ -920,6 +933,7 @@ impl App {
         let detail = net.detail.clone();
         let addr = net.host_addr.clone();
         let mut reinit = false;
+        let mut diagnose = false;
 
         egui::TopBottomPanel::top("session_top").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -960,6 +974,9 @@ impl App {
                         .clicked()
                     {
                         self.show_stats = !self.show_stats;
+                    }
+                    if ui.button("诊断").clicked() {
+                        diagnose = true;
                     }
                     if !connected && ui.button("初始化这台 Mac（SSH）").clicked() {
                         reinit = true;
@@ -1107,6 +1124,40 @@ impl App {
                 ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::Q));
             if quit {
                 self.teardown();
+            }
+        }
+        if diagnose {
+            let host = self
+                .book
+                .hosts
+                .iter()
+                .position(|host| host.addr == addr)
+                .unwrap_or(usize::MAX);
+            let (username, password) = match self.book.hosts.get(host) {
+                Some(host) => (
+                    host.username.clone(),
+                    host.password.clone().unwrap_or_default(),
+                ),
+                None => (String::new(), String::new()),
+            };
+            if username.is_empty() || password.is_empty() {
+                self.error = Some("诊断需要该设备的用户名和密码，请先在登录框里填写".to_owned());
+            } else {
+                let (line_tx, line_rx) = mpsc::channel();
+                let (result_tx, result_rx) = mpsc::channel();
+                provision::spawn_diagnose(addr.clone(), username, password, line_tx, result_tx);
+                self.provision = Some(Provision {
+                    kind: ProvisionKind::Diagnose,
+                    lines: line_rx,
+                    result: result_rx,
+                    log: vec!["[diag] 通过 SSH 收集状态…".to_owned()],
+                    host_index: host,
+                    addr: addr.clone(),
+                    username: String::new(),
+                    password: String::new(),
+                    fingerprint: None,
+                    finished: None,
+                });
             }
         }
         if reinit {
