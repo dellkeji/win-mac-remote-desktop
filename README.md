@@ -65,17 +65,16 @@ cargo test --workspace
 # 1) 创建固定签名证书（只需一次；需要登录钥匙串密码）
 KEYCHAIN_PASSWORD=<登录密码> bash scripts/mac/create-signing-identity.sh
 
-# 2) 在 Mac 本机终端构建（必须是本机终端，SSH 下钥匙串无法授权 codesign）
-security find-identity -v -p codesigning        # 记下 WinMacRemote Self-Signed 的 40 位 SHA1
-CODESIGN_IDENTITY=<SHA1> bash scripts/mac/build-agent.sh
-
-# 3) 授权 Windows 客户端（指纹见下文第 2 节）
-mkdir -p ~/.config/win-mac-remote
-echo <客户端指纹> >> ~/.config/win-mac-remote/authorized_clients
-
-# 4) 无头 Mac：创建固定 1920×1080 虚拟屏，登录后自启、崩溃后自动恢复
-bash scripts/mac/start-agent.sh --port 40443 --virtual-display always --width 1920 --height 1080
+# 2) 一键安装：构建签名 → 认证方式 → 登录自启 → 启动
+bash scripts/mac/install.sh
 ```
+
+`install.sh` 是**唯一需要在本机执行的一步**。首次运行默认使用「macOS 账户密码」认证，
+之后客户端填本机用户名和登录密码即可；想换方式用 `AUTH=password` 或 `AUTH=allowlist` 重跑，
+或直接改 `set-password.sh`。
+
+> 为什么这一步不能从客户端触发：客户端连接之前必须有 agent 在监听，而构建签名要用本机钥匙串、
+> 要读写本机文件，只能在 Mac 上执行。装好之后的所有连接都不需要再碰 Mac。
 
 随后在“系统设置 → 隐私与安全性”里为 **WinMacRemoteAgent** 授予**屏幕与系统音频录制**和**辅助功能**。
 辅助功能没授权时，画面能看但键鼠不会生效，客户端 HUD 会显示 `MISSING ACCESSIBILITY PERMISSION`。
