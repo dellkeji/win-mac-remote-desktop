@@ -360,6 +360,12 @@ private func postMouseMove(x: Double, y: Double) {
     )?.post(tap: .cghidEventTap)
 }
 
+/// 双击需要显式告诉系统"这是第几次点击"。CGEventPost 不会自己累加，
+/// Finder 因此把连续两次点击当成两次单击，表现为双击无效。
+private var lastClickTime: [UInt32: CFAbsoluteTime] = [:]
+private var lastClickPoint: [UInt32: CGPoint] = [:]
+private var clickCounts: [UInt32: Int] = [:]
+
 private func postClick(pressed: Bool, button: CGMouseButton = .left) {
     guard pressed || heldButtons.contains(button.rawValue) else { return }
     let source = CGEventSource(stateID: .hidSystemState)
@@ -371,9 +377,25 @@ private func postClick(pressed: Bool, button: CGMouseButton = .left) {
     case .center: type = pressed ? .otherMouseDown : .otherMouseUp
     default: return // 不做 Back/Forward。
     }
+
+    let key = button.rawValue
+    if pressed {
+        let now = CFAbsoluteTimeGetCurrent()
+        let previous = lastClickTime[key] ?? 0
+        let previousPoint = lastClickPoint[key] ?? CGPoint(x: -1e6, y: -1e6)
+        let withinTime = now - previous <= 0.5
+        let withinDistance = hypot(location.x - previousPoint.x, location.y - previousPoint.y) <= 4
+        let count = withinTime && withinDistance ? min((clickCounts[key] ?? 1) + 1, 3) : 1
+        clickCounts[key] = count
+        lastClickTime[key] = now
+        lastClickPoint[key] = location
+    }
+
     guard let event = CGEvent(
         mouseEventSource: source, mouseType: type, mouseCursorPosition: location, mouseButton: button)
     else { return }
+    // 按下与抬起都要带同一个计数，系统才认这是一次双击的第二下。
+    event.setIntegerValueField(.mouseEventClickState, value: Int64(clickCounts[key] ?? 1))
     event.post(tap: .cghidEventTap)
     if pressed { heldButtons.insert(button.rawValue) } else { heldButtons.remove(button.rawValue) }
 }
