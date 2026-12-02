@@ -183,6 +183,8 @@ bash "$HOME/win-mac-remote/scripts/mac/install.sh"
 }
 
 /// 在后台线程里跑初始化，用回调把日志送回界面。
+///
+/// 有可上传的 .app 时走"传成品"（目标机不需要源码与工具链），否则退回"传源码后现场构建"。
 pub fn spawn_provision(
     host: String,
     username: String,
@@ -201,11 +203,152 @@ pub fn spawn_provision(
                 return;
             }
         };
-        let outcome = runtime.block_on(provision(&host, &username, &password, |line| {
-            let _ = lines.send(line.to_owned());
-        }));
+        let lines_main = lines.clone();
+        let bundle = find_app_bundle();
+        let outcome = match bundle {
+            Some(app_dir) => {
+                let _ = lines_main.send(format!("[init] 使用本机安装包：{}", app_dir.display()));
+                runtime.block_on(provision_with_bundle(
+                    &host,
+                    &username,
+                    &password,
+                    &app_dir,
+                    |line| {
+                        let _ = lines.send(line.to_owned());
+                    },
+                ))
+            }
+            None => {
+                let _ = lines_main
+                    .send("[init] 未找到本机安装包，改为上传源码并在目标机构建".to_owned());
+                runtime.block_on(provision(&host, &username, &password, |line| {
+                    let _ = lines.send(line.to_owned());
+                }))
+            }
+        };
         let _ = result.send(outcome);
     });
+}
+
+// ---------------------------------------------------------------------------
+// 免源码模式：把已签名的 .app 和启动脚本直接传过去，目标机不需要 Xcode/Rust。
+// ---------------------------------------------------------------------------
+
+/// 运行安装所需的脚本随二进制打包，避免要求目标机上有仓库。
+const INSTALL_SH: &str = include_str!("../../../scripts/mac/install.sh");
+const START_SH: &str = include_str!("../../../scripts/mac/start-agent.sh");
+
+/// 在客户端附近找一份可上传的 .app（由任意一台 Mac 构建好、签名后拷过来）。
+pub fn find_app_bundle() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.to_path_buf();
+    let mut candidates = vec![
+        dir.join("WinMacRemoteAgent.app"),
+        dir.join("dist").join("WinMacRemoteAgent.app"),
+    ];
+    // target/release/win-client.exe -> 仓库根
+    let mut cursor = dir.as_path();
+    for _ in 0..4 {
+        candidates.push(cursor.join("dist").join("WinMacRemoteAgent.app"));
+        match cursor.parent() {
+            Some(parent) => cursor = parent,
+            None => break,
+        }
+    }
+    candidates.into_iter().find(|path| path.is_dir())
+}
+
+/// 把 .app 与脚本打成一个 tar.gz；内容布局与源码模式一致。
+fn build_bundle(app_dir: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut builder = tar::Builder::new(&mut encoder);
+        builder
+            .append_dir_all("dist/WinMacRemoteAgent.app", app_dir)
+            .context("打包 App 失败")?;
+        // 脚本用内存里的版本写进归档，保证与客户端同版本。
+        for (name, body) in [("install.sh", INSTALL_SH), ("start-agent.sh", START_SH)] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, format!("scripts/mac/{name}"), body.as_bytes())
+                .context("写入脚本失败")?;
+        }
+        builder.finish().context("完成打包失败")?;
+    }
+    encoder.finish().context("压缩失败")
+}
+
+/// 上传成品并安装：目标机不需要源码、Xcode 或 Rust。
+pub async fn provision_with_bundle(
+    address: &str,
+    username: &str,
+    password: &str,
+    app_dir: &std::path::Path,
+    mut on_line: impl FnMut(&str),
+) -> Result<String> {
+    let host = ssh_host(address);
+    let archive = build_bundle(app_dir)?;
+    on_line(&format!(
+        "[init] 准备上传 {}（{:.1} MB）",
+        app_dir.display(),
+        archive.len() as f64 / 1_048_576.0
+    ));
+
+    const PREPARE: &str = r#"mkdir -p "$HOME/win-mac-remote" && cd "$HOME/win-mac-remote" && base64 -d | tar xzf - && echo "[init] 文件已上传""#;
+    let encoded = base64_encode(&archive);
+    let upload = run(
+        host,
+        22,
+        username,
+        password,
+        PREPARE,
+        Some(&encoded),
+        &mut on_line,
+    )
+    .await?;
+    if upload.code != 0 {
+        bail!("上传安装包失败（退出码 {}）", upload.code);
+    }
+
+    const INSTALL: &str = r#"export PATH="$HOME/.cargo/bin:$PATH"
+bash "$HOME/win-mac-remote/scripts/mac/install.sh" --no-build
+"#;
+    let input = format!("{password}\n");
+    let output = run(host, 22, username, password, INSTALL, Some(&input), on_line).await?;
+    if output.code != 0 {
+        bail!("远端安装失败（退出码 {}）", output.code);
+    }
+    Ok("已上传并安装".to_owned())
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 0b11) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b[1] & 0b1111) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b[2] & 0b111111) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -219,6 +362,48 @@ mod tests {
         assert_eq!(ssh_host("mac-studio.local:40443"), "mac-studio.local");
         assert_eq!(ssh_host("[::1]:40443"), "::1");
         assert_eq!(ssh_host("::1"), "::1");
+    }
+
+    #[test]
+    fn base64_matches_known_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn bundle_archive_contains_app_and_scripts() {
+        let dir = std::env::temp_dir().join(format!("wmr-bundle-{}", std::process::id()));
+        let app = dir.join("WinMacRemoteAgent.app").join("Contents");
+        std::fs::create_dir_all(app.join("MacOS")).unwrap();
+        std::fs::write(app.join("MacOS").join("remote-agent"), b"stub").unwrap();
+
+        let archive = build_bundle(&dir.join("WinMacRemoteAgent.app")).expect("打包失败");
+        let mut entries = Vec::new();
+        let mut reader = tar::Archive::new(flate2::read::GzDecoder::new(archive.as_slice()));
+        for entry in reader.entries().unwrap() {
+            entries.push(
+                entry
+                    .unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        assert!(entries
+            .iter()
+            .any(|e| e.contains("Contents/MacOS/remote-agent")));
+        assert!(entries
+            .iter()
+            .any(|e| e.ends_with("scripts/mac/install.sh")));
+        assert!(entries
+            .iter()
+            .any(|e| e.ends_with("scripts/mac/start-agent.sh")));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
