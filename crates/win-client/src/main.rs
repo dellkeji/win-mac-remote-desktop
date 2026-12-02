@@ -450,7 +450,7 @@ impl App {
                 return;
             }
         };
-        self.teardown();
+        self.teardown("开始新连接");
         self.error = None;
         let state = Arc::new(ConnectionState::new(self.pending_display));
         let (frame_tx, frame_rx) = mpsc::channel();
@@ -498,7 +498,8 @@ impl App {
         self.session = Some(SessionView::default());
     }
 
-    fn teardown(&mut self) {
+    fn teardown(&mut self, reason: &str) {
+        log_line(&format!("teardown: {reason}"));
         if let Some(session) = self.session.as_mut() {
             release_all(session, self.net.as_ref());
         }
@@ -607,7 +608,7 @@ impl App {
             }
         }
         if drop_net {
-            self.teardown();
+            self.teardown("认证失败或协议不兼容");
             return;
         }
         // 解码视频
@@ -938,7 +939,7 @@ impl App {
         egui::TopBottomPanel::top("session_top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("← 断开").clicked() {
-                    self.teardown();
+                    self.teardown("用户点击断开");
                     return;
                 }
                 ui.label(egui::RichText::new(&addr).strong());
@@ -1123,7 +1124,7 @@ impl App {
             let quit =
                 ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::Q));
             if quit {
-                self.teardown();
+                self.teardown("Ctrl+Alt+Q");
             }
         }
         if diagnose {
@@ -1191,7 +1192,7 @@ impl App {
                     });
                 }
             } else {
-                self.teardown();
+                self.teardown("重新初始化");
                 self.begin(addr.clone(), username, password, fingerprint, host, true);
             }
         }
@@ -1226,7 +1227,7 @@ impl App {
                 if ctrl_alt {
                     match key {
                         egui::Key::Q => {
-                            self.teardown();
+                            self.teardown("远程会话内 Ctrl+Alt+Q");
                             return;
                         }
                         egui::Key::S => {
@@ -2014,6 +2015,26 @@ fn attach_parent_console() {
 
 #[cfg(not(all(windows, not(debug_assertions))))]
 fn attach_parent_console() {}
+
+/// 追加一行客户端日志。发布版没有控制台，出问题时靠这个文件定位。
+pub fn log_line(message: &str) {
+    use std::io::Write;
+    let path = hosts::config_dir().join("client.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(file, "[{now}] {message}");
+    }
+}
 
 fn main() -> Result<()> {
     attach_parent_console();
