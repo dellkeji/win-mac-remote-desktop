@@ -1659,6 +1659,19 @@ fn apply_theme(ctx: &egui::Context) {
     visuals.window_corner_radius = egui::CornerRadius::same(14);
     visuals.menu_corner_radius = egui::CornerRadius::same(10);
     visuals.window_stroke = egui::Stroke::new(1.0_f32, BORDER);
+    // 表面越大，阴影越深：弹窗明显、菜单轻一些。
+    visuals.window_shadow = egui::epaint::Shadow {
+        offset: [0, 12],
+        blur: 32,
+        spread: 0,
+        color: egui::Color32::from_black_alpha(38),
+    };
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 16,
+        spread: 0,
+        color: egui::Color32::from_black_alpha(30),
+    };
     visuals.selection.bg_fill = ACCENT;
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     visuals.override_text_color = Some(TEXT_MAIN);
@@ -1990,6 +2003,18 @@ impl App {
 
 /// 统一的弹窗外观：无系统标题栏，自绘圆角卡片与关闭按钮。返回是否请求关闭。
 fn modal(ctx: &egui::Context, title: &str, width: f32, add: impl FnOnce(&mut egui::Ui)) -> bool {
+    // 模态：先铺一层遮罩，并吃掉点击，避免误触背后的列表。
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new(("scrim", title)))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            // 只压暗不拦截：弹窗本身的点击优先级更高，避免遮罩吃掉对话框的点击。
+            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(52));
+        });
+
     let mut close = false;
     egui::Window::new(title)
         .id(egui::Id::new(("modal", title)))
