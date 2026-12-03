@@ -801,30 +801,35 @@ impl App {
             .frame(
                 egui::Frame::NONE
                     .fill(CARD_BG)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
+                    .inner_margin(egui::Margin::symmetric(18, 12)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(2.0);
                     ui.label(
                         egui::RichText::new("WinMacRemote")
-                            .size(18.0)
+                            .size(17.0)
                             .strong()
                             .color(TEXT_MAIN),
                     );
-                    ui.add_space(14.0);
-                    let hint = "输入 Mac 的 IP 地址，例如 192.168.1.10";
-                    let width = (ui.available_width() - 260.0).max(200.0);
+                    ui.add_space(20.0);
+                    // 输入框与主按钮成组：宽度固定，不再随窗口拉伸。
+                    let hint = "输入 Mac 的 IP 地址";
                     ui.add(
                         egui::TextEdit::singleline(&mut self.addr_input)
                             .hint_text(hint)
-                            .desired_width(width)
+                            .desired_width(300.0)
                             .margin(egui::Margin::symmetric(10, 9)),
                     );
-                    let connect_button =
-                        egui::Button::new(egui::RichText::new("连接").color(egui::Color32::WHITE))
-                            .fill(ACCENT)
-                            .min_size(egui::vec2(64.0, 30.0));
+                    ui.add_space(8.0);
+                    let connect_button = egui::Button::new(
+                        egui::RichText::new("连接")
+                            .size(14.0)
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(ACCENT)
+                    .corner_radius(8)
+                    .min_size(egui::vec2(72.0, 32.0));
                     if ui.add(connect_button).clicked() {
                         let addr = self.addr_input.trim().to_owned();
                         if addr.is_empty() {
@@ -845,19 +850,22 @@ impl App {
                             });
                         }
                     }
-                    if ui.button("＋ 添加").clicked() {
-                        self.dialog = Some(Dialog::Edit {
-                            index: None,
-                            name: String::new(),
-                            addr: self.addr_input.trim().to_owned(),
-                            username: String::new(),
-                            password: String::new(),
-                            remember: true,
-                        });
-                    }
-                    if ui.button("本机指纹").clicked() {
-                        self.show_fingerprint = true;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(secondary_button("本机指纹")).clicked() {
+                            self.show_fingerprint = true;
+                        }
+                        ui.add_space(8.0);
+                        if ui.add(secondary_button("+ 添加")).clicked() {
+                            self.dialog = Some(Dialog::Edit {
+                                index: None,
+                                name: String::new(),
+                                addr: self.addr_input.trim().to_owned(),
+                                username: String::new(),
+                                password: String::new(),
+                                remember: true,
+                            });
+                        }
+                    });
                 });
                 if let Some(error) = &self.error {
                     ui.colored_label(egui::Color32::from_rgb(200, 60, 60), error);
@@ -999,7 +1007,7 @@ impl App {
 
         egui::TopBottomPanel::top("session_top").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("← 断开").clicked() {
+                if ui.add(secondary_button("← 断开")).clicked() {
                     log_line("点击：断开");
                     self.teardown("用户点击断开");
                     return;
@@ -1028,21 +1036,19 @@ impl App {
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(if self.show_stats {
-                            "隐藏详情"
-                        } else {
-                            "详细信息"
-                        })
-                        .clicked()
-                    {
+                    let details = if self.show_stats {
+                        "隐藏详情"
+                    } else {
+                        "详细信息"
+                    };
+                    if ui.add(secondary_button(details)).clicked() {
                         self.show_stats = !self.show_stats;
                     }
-                    if ui.button("诊断").clicked() {
+                    if ui.add(secondary_button("诊断")).clicked() {
                         log_line("点击：诊断");
                         diagnose = true;
                     }
-                    if !connected && ui.button("初始化这台 Mac（SSH）").clicked() {
+                    if !connected && ui.add(secondary_button("初始化这台 Mac")).clicked() {
                         log_line("点击：初始化");
                         reinit = true;
                     }
@@ -2122,6 +2128,19 @@ fn close_cross(ui: &mut egui::Ui, size: f32) -> bool {
 fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).size(12.5).color(TEXT_WEAK));
     ui.add_space(2.0);
+}
+
+/// 次要按钮：描边、透明底，视觉层级低于主按钮。
+fn secondary_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(text.to_owned())
+            .size(14.0)
+            .color(TEXT_MAIN),
+    )
+    .fill(egui::Color32::TRANSPARENT)
+    .stroke(egui::Stroke::new(1.0_f32, BORDER))
+    .corner_radius(8)
+    .min_size(egui::vec2(84.0, 32.0))
 }
 
 fn primary_button(text: &str) -> egui::Button<'static> {
