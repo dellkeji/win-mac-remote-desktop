@@ -899,15 +899,17 @@ impl App {
                             connect = Some(index);
                         }
                         response.context_menu(|ui| {
-                            if ui.button("连接").clicked() {
+                            style_menu(ui);
+                            if menu_item(ui, "连接", false).clicked() {
                                 connect = Some(index);
                                 ui.close_menu();
                             }
-                            if ui.button("编辑").clicked() {
+                            if menu_item(ui, "编辑", false).clicked() {
                                 edit = Some(index);
                                 ui.close_menu();
                             }
-                            if ui.button("删除").clicked() {
+                            ui.separator();
+                            if menu_item(ui, "删除", true).clicked() {
                                 remove = Some(index);
                                 ui.close_menu();
                             }
@@ -2021,6 +2023,42 @@ fn modal(ctx: &egui::Context, title: &str, width: f32, add: impl FnOnce(&mut egu
             add(ui);
         });
     close
+}
+
+/// 右键菜单的统一版式：更宽的行、统一内边距。
+fn style_menu(ui: &mut egui::Ui) {
+    ui.set_min_width(168.0);
+    ui.spacing_mut().button_padding = egui::vec2(12.0, 8.0);
+    ui.spacing_mut().item_spacing.y = 2.0;
+}
+
+/// 菜单项：整行可点，悬停有底色，危险操作显示为红色。
+fn menu_item(ui: &mut egui::Ui, text: &str, danger: bool) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if response.hovered() {
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::same(6),
+                egui::Color32::from_rgb(240, 243, 249),
+            );
+        }
+        let color = if danger {
+            egui::Color32::from_rgb(198, 62, 62)
+        } else {
+            TEXT_MAIN
+        };
+        painter.text(
+            rect.left_center() + egui::vec2(10.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            text,
+            egui::FontId::proportional(14.0),
+            color,
+        );
+    }
+    response
 }
 
 /// 自绘的关闭叉号。用线条画而不是字符，避免字体缺字形显示成方框。
