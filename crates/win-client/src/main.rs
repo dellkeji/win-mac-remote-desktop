@@ -171,7 +171,8 @@ struct Provision {
     username: String,
     password: String,
     fingerprint: Option<Fingerprint>,
-    finished: Option<Result<String>>,
+    /// 结果里的错误已转成字符串：anyhow::Error 不能 Clone，而这里需要按帧读取。
+    finished: Option<Result<String, String>>,
 }
 
 impl Provision {
@@ -184,7 +185,7 @@ impl Provision {
         }
         if self.finished.is_none() {
             if let Ok(result) = self.result.try_recv() {
-                self.finished = Some(result);
+                self.finished = Some(result.map_err(|error| format!("{error:#}")));
             }
         }
     }
@@ -349,21 +350,56 @@ impl App {
             return;
         };
         provision.pump();
-        if matches!(&provision.finished, Some(Ok(_))) {
-            let Some(done) = self.provision.take() else {
-                return;
-            };
-            if let Some(host) = self.book.hosts.get_mut(done.host_index) {
-                host.initialized = true;
-                let _ = self.book.save();
+        let kind = provision.kind;
+        let Some(finished) = provision.finished.clone() else {
+            return;
+        };
+        match (kind, finished) {
+            // 诊断只展示结果，绝不发起连接。
+            (ProvisionKind::Diagnose, _) => {}
+            (ProvisionKind::Init, Ok(_)) => {
+                let Some(done) = self.provision.take() else {
+                    return;
+                };
+                if let Some(host) = self.book.hosts.get_mut(done.host_index) {
+                    host.initialized = true;
+                    let _ = self.book.save();
+                }
+                self.connect(
+                    done.addr,
+                    done.username,
+                    done.password,
+                    done.fingerprint,
+                    false,
+                );
             }
-            self.connect(
-                done.addr,
-                done.username,
-                done.password,
-                done.fingerprint,
-                false,
-            );
+            (ProvisionKind::Init, Err(error)) => {
+                let error = error.as_str();
+                let Some(done) = self.provision.take() else {
+                    return;
+                };
+                let already_usable = self
+                    .book
+                    .hosts
+                    .get(done.host_index)
+                    .map(|host| host.initialized)
+                    .unwrap_or(false);
+                if already_usable {
+                    // 以前连通过：初始化失败多半只是构建问题，服务可能仍在跑。
+                    self.error = Some(format!("自动初始化未完成，已直接连接：{error}"));
+                    self.connect(
+                        done.addr,
+                        done.username,
+                        done.password,
+                        done.fingerprint,
+                        false,
+                    );
+                } else {
+                    self.error = Some(format!(
+                        "初始化这台 Mac 失败：{error}。请确认已开启「远程登录」，且目标机可写入 ~/win-mac-remote。"
+                    ));
+                }
+            }
         }
     }
 
@@ -388,8 +424,18 @@ impl App {
             if running {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("正在通过 SSH 构建并启动服务，可能需要 1–2 分钟…");
+                    ui.label(if diagnostic {
+                        "正在收集 Mac 端状态…"
+                    } else {
+                        "正在通过 SSH 构建并启动服务，可能需要 1–2 分钟…"
+                    });
                 });
+            } else if diagnostic {
+                ui.label(
+                    egui::RichText::new("诊断只读，不会影响当前连接")
+                        .size(12.5)
+                        .color(TEXT_WEAK),
+                );
             }
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
@@ -403,7 +449,8 @@ impl App {
             ui.separator();
             ui.horizontal(|ui| {
                 if !running {
-                    if ui.button("仍然连接").clicked() {
+                    // 诊断没有可连接的意义，不提供这个按钮，避免误触发出一次空凭据连接。
+                    if !diagnostic && ui.button("仍然连接").clicked() {
                         connect_anyway = true;
                     }
                     if ui.button("关闭").clicked() {
@@ -436,6 +483,14 @@ impl App {
         fingerprint: Option<Fingerprint>,
         remember_password: bool,
     ) {
+        log_line(&format!(
+            "connect: {addr}（用户 {username:?}，密码{}）",
+            if password.is_empty() {
+                "为空"
+            } else {
+                "已填"
+            }
+        ));
         let addr = match hosts::normalize_address(&addr) {
             Ok(addr) => addr,
             Err(reason) => {
@@ -939,6 +994,7 @@ impl App {
         egui::TopBottomPanel::top("session_top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("← 断开").clicked() {
+                    log_line("点击：断开");
                     self.teardown("用户点击断开");
                     return;
                 }
@@ -977,9 +1033,11 @@ impl App {
                         self.show_stats = !self.show_stats;
                     }
                     if ui.button("诊断").clicked() {
+                        log_line("点击：诊断");
                         diagnose = true;
                     }
                     if !connected && ui.button("初始化这台 Mac（SSH）").clicked() {
+                        log_line("点击：初始化");
                         reinit = true;
                     }
                 });
@@ -1142,10 +1200,12 @@ impl App {
                 None => (String::new(), String::new()),
             };
             if username.is_empty() || password.is_empty() {
+                log_line("诊断：缺少凭据，未执行");
                 self.error = Some("诊断需要该设备的用户名和密码，请先在登录框里填写".to_owned());
             } else {
                 let (line_tx, line_rx) = mpsc::channel();
                 let (result_tx, result_rx) = mpsc::channel();
+                log_line("诊断：已启动 SSH 采集");
                 provision::spawn_diagnose(addr.clone(), username, password, line_tx, result_tx);
                 self.provision = Some(Provision {
                     kind: ProvisionKind::Diagnose,
