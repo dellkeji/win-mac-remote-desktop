@@ -1103,21 +1103,7 @@ impl App {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                egui::RichText::new("✕")
-                                                                    .size(12.0)
-                                                                    .color(
-                                                                        egui::Color32::from_rgb(
-                                                                            170, 178, 190,
-                                                                        ),
-                                                                    ),
-                                                            )
-                                                            .frame(false),
-                                                        )
-                                                        .clicked()
-                                                    {
+                                                    if close_cross(ui, 18.0) {
                                                         close = true;
                                                     }
                                                 },
@@ -2026,12 +2012,7 @@ fn modal(ctx: &egui::Context, title: &str, width: f32, add: impl FnOnce(&mut egu
                         .color(TEXT_MAIN),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let button = egui::Button::new(
-                        egui::RichText::new("\u{2715}").size(15.0).color(TEXT_WEAK),
-                    )
-                    .frame(false)
-                    .min_size(egui::vec2(24.0, 24.0));
-                    if ui.add(button).clicked() {
+                    if close_cross(ui, 22.0) {
                         close = true;
                     }
                 });
@@ -2040,6 +2021,36 @@ fn modal(ctx: &egui::Context, title: &str, width: f32, add: impl FnOnce(&mut egu
             add(ui);
         });
     close
+}
+
+/// 自绘的关闭叉号。用线条画而不是字符，避免字体缺字形显示成方框。
+fn close_cross(ui: &mut egui::Ui, size: f32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let color = if response.hovered() {
+            TEXT_MAIN
+        } else {
+            TEXT_WEAK
+        };
+        let stroke = egui::Stroke::new(1.4_f32, color);
+        let inset = size * 0.28;
+        let painter = ui.painter();
+        painter.line_segment(
+            [
+                rect.left_top() + egui::vec2(inset, inset),
+                rect.right_bottom() - egui::vec2(inset, inset),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                rect.right_top() + egui::vec2(-inset, inset),
+                rect.left_bottom() + egui::vec2(inset, -inset),
+            ],
+            stroke,
+        );
+    }
+    response.clicked()
 }
 
 fn field_label(ui: &mut egui::Ui, text: &str) {
