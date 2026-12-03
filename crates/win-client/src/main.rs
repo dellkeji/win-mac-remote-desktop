@@ -2051,15 +2051,18 @@ fn modal(ctx: &egui::Context, title: &str, width: f32, add: impl FnOnce(&mut egu
 }
 
 /// 右键菜单的统一版式：更宽的行、统一内边距。
+/// 菜单固定宽度：浮动层里 `available_width()` 近似无限，用它会撑满屏幕。
+const MENU_WIDTH: f32 = 150.0;
+
 fn style_menu(ui: &mut egui::Ui) {
-    ui.set_min_width(168.0);
-    ui.spacing_mut().button_padding = egui::vec2(12.0, 8.0);
+    ui.set_width(MENU_WIDTH);
+    ui.spacing_mut().button_padding = egui::vec2(10.0, 8.0);
     ui.spacing_mut().item_spacing.y = 2.0;
 }
 
 /// 菜单项：整行可点，悬停有底色，危险操作显示为红色。
 fn menu_item(ui: &mut egui::Ui, text: &str, danger: bool) -> egui::Response {
-    let width = ui.available_width();
+    let width = MENU_WIDTH.min(ui.available_width().max(60.0));
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
