@@ -813,7 +813,7 @@ impl App {
                             .color(TEXT_MAIN),
                     );
                     ui.add_space(14.0);
-                    let hint = "输入 IP:端口，例如 192.168.1.10:40443";
+                    let hint = "输入 Mac 的 IP 地址，例如 192.168.1.10";
                     let width = (ui.available_width() - 260.0).max(200.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.addr_input)
@@ -921,7 +921,7 @@ impl App {
                             self.dialog = Some(Dialog::Edit {
                                 index: Some(index),
                                 name: host.name.clone(),
-                                addr: host.addr.clone(),
+                                addr: host.display_addr(),
                                 username: host.username.clone(),
                                 password: host.password.clone().unwrap_or_default(),
                                 remember: host.remember_password,
@@ -971,7 +971,11 @@ impl App {
                     });
                 ui.add_space(20.0);
                 if let Some(host) = self.selected.and_then(|index| self.book.hosts.get(index)) {
-                    ui.label(format!("已选择：{}（{}）", host.label(), host.addr));
+                    ui.label(format!(
+                        "已选择：{}（{}）",
+                        host.label(),
+                        host.display_addr()
+                    ));
                     if ui.button("连接这台机器").clicked() {
                         self.start_host(self.selected.unwrap_or(0));
                     }
@@ -998,7 +1002,7 @@ impl App {
                     self.teardown("用户点击断开");
                     return;
                 }
-                ui.label(egui::RichText::new(&addr).strong());
+                ui.label(egui::RichText::new(hosts::display_address(&addr)).strong());
                 ui.separator();
                 let text = if connected {
                     status.map(StatusReport::describe).unwrap_or("已连接")
@@ -1527,7 +1531,7 @@ fn host_row(ui: &mut egui::Ui, host: &hosts::Host, selected: bool) -> egui::Resp
         painter.text(
             egui::pos2(text_x, rect.center().y + 8.0),
             egui::Align2::LEFT_CENTER,
-            &host.addr,
+            host.display_addr(),
             egui::FontId::proportional(12.0),
             TEXT_WEAK,
         );
@@ -1848,7 +1852,7 @@ impl App {
                     input(ui, &mut name, "例如 工作室 M3");
                     ui.add_space(10.0);
                     field_label(ui, "地址");
-                    input(ui, &mut addr, "192.168.1.10:40443");
+                    input(ui, &mut addr, "192.168.1.10");
                     ui.add_space(10.0);
                     field_label(ui, "用户名");
                     input(ui, &mut username, "Mac 账户名，例如 macuser");
@@ -1913,7 +1917,7 @@ impl App {
                 let mut connect = false;
                 if modal(ctx, "登录", 430.0, |ui| {
                     ui.label(
-                        egui::RichText::new(format!("连接到 {addr}"))
+                        egui::RichText::new(format!("连接到 {}", hosts::display_address(&addr)))
                             .size(13.0)
                             .color(TEXT_WEAK),
                     );

@@ -73,6 +73,24 @@ fn parse_port(text: &str) -> Result<u16, String> {
     }
 }
 
+/// 界面展示用的地址：默认端口不显示，用户只看到 IP/主机名。
+pub fn display_address(addr: &str) -> String {
+    // IPv6 形如 [::1]:40443
+    if let Some(rest) = addr.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail.strip_prefix(':').unwrap_or("");
+            if port.is_empty() || port == DEFAULT_PORT.to_string() {
+                return format!("[{host}]");
+            }
+        }
+        return addr.to_owned();
+    }
+    match addr.rsplit_once(':') {
+        Some((host, port)) if port == DEFAULT_PORT.to_string() => host.to_owned(),
+        _ => addr.to_owned(),
+    }
+}
+
 /// 配置目录：与旧版客户端保持一致，避免换目录后本机身份变化、
 /// 导致 Mac 端原有的客户端指纹授权失效。
 pub fn config_dir() -> PathBuf {
@@ -118,12 +136,17 @@ impl Host {
         }
     }
 
+    /// 展示用地址（默认端口省略）。
+    pub fn display_addr(&self) -> String {
+        display_address(&self.addr)
+    }
+
     /// 列表里显示的名称：没填名称时用地址。
-    pub fn label(&self) -> &str {
+    pub fn label(&self) -> String {
         if self.name.trim().is_empty() {
-            &self.addr
+            self.display_addr()
         } else {
-            &self.name
+            self.name.clone()
         }
     }
 }
@@ -182,6 +205,18 @@ impl HostBook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_hides_default_port_only() {
+        assert_eq!(display_address("192.168.1.10:40443"), "192.168.1.10");
+        assert_eq!(
+            display_address("192.168.1.10:50000"),
+            "192.168.1.10:50000"
+        );
+        assert_eq!(display_address("mac.local:40443"), "mac.local");
+        assert_eq!(display_address("[::1]:40443"), "[::1]");
+        assert_eq!(display_address("[::1]:50000"), "[::1]:50000");
+    }
 
     #[test]
     fn address_gets_default_port() {
@@ -267,7 +302,7 @@ mod tests {
     #[test]
     fn label_falls_back_to_address() {
         let mut host = Host::new("   ".into(), "192.168.1.5:40443".into());
-        assert_eq!(host.label(), "192.168.1.5:40443");
+        assert_eq!(host.label(), "192.168.1.5");
         host.name = "工作室".into();
         assert_eq!(host.label(), "工作室");
     }
