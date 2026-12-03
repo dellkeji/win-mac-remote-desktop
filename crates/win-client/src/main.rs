@@ -235,6 +235,8 @@ struct App {
     book: hosts::HostBook,
     selected: Option<usize>,
     addr_input: String,
+    /// 设备列表搜索词。
+    search: String,
     dialog: Option<Dialog>,
     error: Option<String>,
     identity: Identity,
@@ -277,6 +279,7 @@ impl App {
             book: hosts::HostBook::load(),
             selected: None,
             addr_input: String::new(),
+            search: String::new(),
             dialog: None,
             error: None,
             identity,
@@ -818,6 +821,8 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.addr_input)
                             .hint_text(hint)
+                            .background_color(FIELD_BG)
+                            .text_color(TEXT_MAIN)
                             .desired_width(300.0)
                             .margin(egui::Margin::symmetric(10, 9)),
                     );
@@ -890,13 +895,46 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.add_space(2.0);
-                ui.label(egui::RichText::new("设备").size(12.5).color(TEXT_WEAK));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("设备").size(12.5).color(TEXT_WEAK));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(self.book.hosts.len().to_string())
+                                .size(12.0)
+                                .color(TEXT_WEAK),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+                // 设备多了以后靠搜索定位；输入即过滤，不需要按钮。
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("搜索名称或地址")
+                        .background_color(FIELD_BG)
+                        .text_color(TEXT_MAIN)
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::Margin::symmetric(9, 7)),
+                );
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let mut connect = None;
                     let mut edit = None;
                     let mut remove = None;
+                    let keyword = self.search.trim().to_lowercase();
+                    let mut matched = 0usize;
                     for (index, host) in self.book.hosts.iter().enumerate() {
+                        if !keyword.is_empty() {
+                            let haystack = format!(
+                                "{} {} {}",
+                                host.name.to_lowercase(),
+                                host.addr.to_lowercase(),
+                                host.username.to_lowercase()
+                            );
+                            if !haystack.contains(&keyword) {
+                                continue;
+                            }
+                        }
+                        matched += 1;
                         let selected = self.selected == Some(index);
                         let response = host_row(ui, host, selected);
                         ui.add_space(4.0);
@@ -945,7 +983,10 @@ impl App {
                     }
                     if self.book.hosts.is_empty() {
                         ui.add_space(12.0);
-                        ui.weak("还没有机器。点击上方「＋ 添加」，或直接输入地址连接。");
+                        ui.weak("还没有设备。点上方「+ 添加」，或直接输入地址连接。");
+                    } else if matched == 0 {
+                        ui.add_space(12.0);
+                        ui.weak("没有匹配的设备。");
                     }
                 });
             });
@@ -1561,11 +1602,15 @@ fn resolve_address(addr: &str) -> Result<SocketAddr, String> {
 }
 
 /// 密码输入框：与普通输入框同样外观，但内容遮蔽。
+const FIELD_BG: egui::Color32 = egui::Color32::from_rgb(242, 244, 248);
+
 fn password_input(ui: &mut egui::Ui, value: &mut String, hint: &str) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(value)
             .password(true)
             .hint_text(hint)
+            .background_color(FIELD_BG)
+            .text_color(TEXT_MAIN)
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(10, 9)),
     )
@@ -1576,6 +1621,8 @@ fn input(ui: &mut egui::Ui, value: &mut String, hint: &str) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(value)
             .hint_text(hint)
+            .background_color(FIELD_BG)
+            .text_color(TEXT_MAIN)
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(10, 9)),
     )
@@ -1679,7 +1726,8 @@ fn apply_theme(ctx: &egui::Context) {
         color: egui::Color32::from_black_alpha(30),
     };
     visuals.selection.bg_fill = ACCENT;
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    // 输入框聚焦时画的就是这条 stroke：用品牌色细环，替代系统默认蓝。
+    visuals.selection.stroke = egui::Stroke::new(1.2_f32, ACCENT);
     visuals.override_text_color = Some(TEXT_MAIN);
     visuals.hyperlink_color = ACCENT;
 
@@ -1707,6 +1755,7 @@ fn apply_theme(ctx: &egui::Context) {
     style.spacing.button_padding = egui::vec2(14.0, 7.0);
     style.spacing.interact_size.y = 30.0;
     style.spacing.window_margin = egui::Margin::same(16);
+    style.spacing.menu_margin = egui::Margin::same(6);
 
     use egui::{FontFamily, FontId, TextStyle};
     style.text_styles = [
@@ -2069,7 +2118,7 @@ fn style_menu(ui: &mut egui::Ui) {
 /// 菜单项：整行可点，悬停有底色，危险操作显示为红色。
 fn menu_item(ui: &mut egui::Ui, text: &str, danger: bool) -> egui::Response {
     let width = MENU_WIDTH.min(ui.available_width().max(60.0));
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if response.hovered() {
@@ -2088,7 +2137,7 @@ fn menu_item(ui: &mut egui::Ui, text: &str, danger: bool) -> egui::Response {
             rect.left_center() + egui::vec2(10.0, 0.0),
             egui::Align2::LEFT_CENTER,
             text,
-            egui::FontId::proportional(14.0),
+            egui::FontId::proportional(13.5),
             color,
         );
     }
