@@ -6,10 +6,12 @@
 //!
 //! 不做中继与打洞：所有连接都是内网直连（局域网、跨网段、公司 VPN）。
 
+pub mod files;
 pub mod identity;
 pub mod session;
 pub mod verify;
 
+pub use files::{Entry, CHUNK};
 pub use identity::{Fingerprint, Identity};
 pub use session::{recv_frame, send_frame, ControlChannel, Session};
 pub use verify::{AllowListClientVerifier, PinnedServerVerifier};

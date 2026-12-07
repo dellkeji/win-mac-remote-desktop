@@ -1,0 +1,300 @@
+//! Mac 端文件服务：在已认证的 QUIC 连接上接受客户端打开的双向流，处理文件操作。
+//!
+//! 设计约束（安全边界在服务端落实，协议层只负责格式）：
+//! - **列目录 / 下载**：路径解析后必须落在允许的根目录内（默认 home），拒绝符号链接逃逸。
+//! - **上传**：只写入固定收件目录 `~/Downloads/wmr-incoming`，文件名经过
+//!   [`fileproto::sanitize_file_name`] 清洗，杜绝路径穿越。
+//! - 每条流一次操作，处理完即结束，不占用画面与输入通道。
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use transport::files as fileproto;
+
+/// 允许浏览与下载的根目录。默认 home，因为远端使用者就是本机用户。
+fn allowed_root() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// 把客户端传来的路径解析为规范化的绝对路径。
+///
+/// 客户端列表以 `/` 开头（协议约定），指向 home 下的位置；
+/// 服务端把它拼接到 home，再要求结果仍在 home 内。
+fn resolve_within_home(raw: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Ok(allowed_root());
+    }
+    let mut combined = allowed_root();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            anyhow::bail!("不允许使用 ..");
+        }
+        combined.push(segment);
+    }
+    Ok(combined)
+}
+
+/// 进一步拒绝穿过符号链接逃出 home 的路径。
+async fn real_within_home(path: &Path) -> Result<PathBuf> {
+    let real = tokio::fs::canonicalize(path)
+        .await
+        .with_context(|| format!("路径不存在或不可访问：{}", path.display()))?;
+    let home = tokio::fs::canonicalize(allowed_root())
+        .await
+        .context("home 目录无法解析")?;
+    if !(real == home || real.starts_with(&home)) {
+        anyhow::bail!("路径越界：{}", path.display());
+    }
+    Ok(real)
+}
+
+/// 文件服务主循环：接受双向流并逐条处理。
+pub async fn run(connection: quinn::Connection, inbox: PathBuf) {
+    loop {
+        let (mut send, mut recv) = match connection.accept_bi().await {
+            Ok(pair) => pair,
+            Err(_) => return, // 连接已关闭，正常退出
+        };
+        let inbox = inbox.clone();
+        tokio::spawn(async move {
+            if let Err(error) = handle_stream(&mut send, &mut recv, &inbox).await {
+                eprintln!("[files] 操作失败：{error:#}");
+                // 尽力把错误告知客户端；流可能已被写坏，忽略结果
+                let _ = send
+                    .write_all(&fileproto::encode_err(&format!("{error:#}")))
+                    .await;
+            }
+            let _ = send.finish();
+        });
+    }
+}
+
+/// 处理一条双向流上的完整文件操作。
+async fn handle_stream(
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    inbox: &Path,
+) -> Result<()> {
+    // 请求头不会超过 MAX_NAME + 16 字节，一次读完
+    let mut head = vec![0u8; fileproto::MAX_NAME + 16];
+    let mut filled = 0usize;
+    // 读到能识别操作码 + 后续长度前缀为止；最简做法：先把头部尽量读满
+    loop {
+        let Some(n) = recv
+            .read(&mut head[filled..])
+            .await
+            .context("读文件请求头失败")?
+        else {
+            break;
+        };
+        filled += n;
+        // 上传时头后面紧跟数据，最多再读一次就停（避免把数据读进头缓冲）
+        if filled >= head.len() {
+            break;
+        }
+        // 尝试判断请求是否已完整：list/download 请求就是 op+str；upload 还需要 8 字节
+        if request_complete(&head[..filled]) {
+            break;
+        }
+    }
+    let head = &head[..filled];
+    if head.is_empty() {
+        anyhow::bail!("空请求");
+    }
+    match head[0] {
+        fileproto::OP_LIST => {
+            let mut cursor = 1usize;
+            let path = fileproto::get_str(head, &mut cursor)?;
+            list_dir(send, &path).await
+        }
+        fileproto::OP_DOWNLOAD => {
+            let mut cursor = 1usize;
+            let path = fileproto::get_str(head, &mut cursor)?;
+            download(send, recv, &path).await
+        }
+        fileproto::OP_UPLOAD => {
+            let mut cursor = 1usize;
+            let name = fileproto::get_str(head, &mut cursor)?;
+            let size = fileproto::get_u64(head, &mut cursor)?;
+            let leftover = &head[cursor.min(head.len())..];
+            upload(recv, inbox, &name, size, leftover).await?;
+            send.write_all(&fileproto::encode_ok())
+                .await
+                .context("写上传确认失败")
+        }
+        other => anyhow::bail!("未知操作码 {other}"),
+    }
+}
+
+/// 判断已读入的请求头是否完整（操作码 + 字符串 [+ u64]）。
+fn request_complete(head: &[u8]) -> bool {
+    if head.len() < 5 {
+        return false;
+    }
+    let str_len = u32::from_be_bytes(head[1..5].try_into().expect("已确认 4 字节")) as usize;
+    match head[0] {
+        fileproto::OP_LIST | fileproto::OP_DOWNLOAD => head.len() >= 5 + str_len,
+        fileproto::OP_UPLOAD => head.len() >= 5 + str_len + 8,
+        _ => true, // 未知操作码，直接交给 handler 报错
+    }
+}
+
+/// 列出目录内容，目录在前、名称排序。
+async fn list_dir(send: &mut quinn::SendStream, raw: &str) -> Result<()> {
+    let target = resolve_within_home(raw)?;
+    let real = real_within_home(&target).await?;
+    let mut entries = Vec::new();
+    let mut reader = match tokio::fs::read_dir(&real).await {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = send
+                .write_all(&fileproto::encode_err(&format!("无法读取目录：{error}")))
+                .await;
+            return Ok(());
+        }
+    };
+    while let Some(entry) = reader.next_entry().await.context("读目录项失败")? {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let metadata = entry.metadata().await.context("读元数据失败")?;
+        entries.push(fileproto::Entry {
+            name,
+            is_dir: metadata.is_dir(),
+            size: if metadata.is_dir() { 0 } else { metadata.len() },
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    let body = fileproto::encode_entries(&entries);
+    send.write_all(&body).await.context("写目录列表失败")?;
+    Ok(())
+}
+
+/// 下载：流式读取并发送，不整体载入内存。
+async fn download(
+    send: &mut quinn::SendStream,
+    _recv: &mut quinn::RecvStream,
+    raw: &str,
+) -> Result<()> {
+    let target = resolve_within_home(raw)?;
+    let real = real_within_home(&target).await?;
+    let metadata = tokio::fs::metadata(&real)
+        .await
+        .with_context(|| format!("读文件元数据失败：{}", real.display()))?;
+    if metadata.is_dir() {
+        let _ = send
+            .write_all(&fileproto::encode_err("这是一个目录，不能下载"))
+            .await;
+        return Ok(());
+    }
+    let mut file = match tokio::fs::File::open(&real).await {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = send
+                .write_all(&fileproto::encode_err(&format!("打开文件失败：{error}")))
+                .await;
+            return Ok(());
+        }
+    };
+
+    // 响应头：状态 + 大小
+    let mut head = fileproto::encode_ok();
+    head.extend_from_slice(&metadata.len().to_be_bytes());
+    send.write_all(&head).await.context("写下载头失败")?;
+
+    let mut buffer = vec![0u8; fileproto::CHUNK];
+    loop {
+        let n = file.read(&mut buffer).await.context("读文件内容失败")?;
+        if n == 0 {
+            break;
+        }
+        send.write_all(&buffer[..n])
+            .await
+            .context("发文件数据失败")?;
+    }
+    Ok(())
+}
+
+/// 上传：把数据流写进收件目录，清洗文件名。
+async fn upload(
+    recv: &mut quinn::RecvStream,
+    inbox: &Path,
+    raw_name: &str,
+    size: u64,
+    leftover: &[u8],
+) -> Result<()> {
+    let name = fileproto::sanitize_file_name(raw_name)
+        .ok_or_else(|| anyhow::anyhow!("文件名不合法，已拒绝"))?;
+    if size > 8 * 1024 * 1024 * 1024 {
+        anyhow::bail!("文件超过 8 GiB，拒绝接收");
+    }
+    tokio::fs::create_dir_all(inbox)
+        .await
+        .context("创建收件目录失败")?;
+    let dest = inbox.join(&name);
+    // 同名文件不覆盖：追加序号
+    let mut final_path = dest.clone();
+    let mut serial = 1u32;
+    while tokio::fs::try_exists(&final_path).await.unwrap_or(false) {
+        let stem = name.trim_end_matches(|c| c != '.');
+        let ext = &name[stem.len()..];
+        final_path = inbox.join(format!("{}-{}{}", stem.trim_end_matches('.'), serial, ext));
+        serial += 1;
+    }
+    let mut file = tokio::fs::File::create(&final_path)
+        .await
+        .with_context(|| format!("创建文件失败：{}", final_path.display()))?;
+
+    let mut received = 0u64;
+    if !leftover.is_empty() {
+        file.write_all(leftover).await.context("写首批数据失败")?;
+        received += leftover.len() as u64;
+    }
+    let mut buffer = vec![0u8; fileproto::CHUNK];
+    while received < size {
+        let want = buffer.len().min((size - received) as usize);
+        let Some(n) = recv.read(&mut buffer[..want]).await.context("读上传数据")? else {
+            anyhow::bail!("上传中断：只收到 {received}/{size} 字节");
+        };
+        file.write_all(&buffer[..n]).await.context("写上传数据")?;
+        received += n as u64;
+    }
+    eprintln!(
+        "[files] 收到上传 {}（{} 字节）",
+        final_path.display(),
+        received
+    );
+    Ok(())
+}
+
+/// 验证路径解析逻辑（不触碰真实文件系统）。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Component;
+
+    #[test]
+    fn paths_stay_inside_home() {
+        assert!(resolve_within_home("/Documents").is_ok());
+        assert!(resolve_within_home("/../../etc/passwd").is_err());
+        assert!(resolve_within_home("").is_ok()); // 根 = home
+    }
+
+    #[test]
+    fn empty_segments_are_ignored() {
+        let p = resolve_within_home("/a//b/./c").unwrap();
+        let segs: Vec<_> = p.components().collect();
+        assert!(matches!(segs[..], [Component::RootDir, ..]));
+        assert!(p.ends_with("a/b/c"));
+    }
+}

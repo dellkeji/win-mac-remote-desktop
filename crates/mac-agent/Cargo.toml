@@ -16,4 +16,5 @@ transport.workspace = true
 keymap.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
+quinn.workspace = true
 base64 = "0.22"

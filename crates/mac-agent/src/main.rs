@@ -32,6 +32,8 @@ use transport::{Identity, Session};
 
 mod pam;
 
+mod file_service;
+
 const DEFAULT_PORT: u16 = 40443;
 /// 客户端连上后必须在此时间内发出 Hello，否则释放控制租约。
 const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
@@ -718,6 +720,18 @@ async fn handle_session(
 
     eprintln!("[session] 已发 Welcome");
     let (connection, mut control) = session.split();
+
+    // 文件服务：在独立任务里接受客户端打开的双向流，每条流处理一次文件操作。
+    // 收件目录在连接建立时确定，会话结束后任务自动因 connection 关闭而退出。
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let inbox = home.join("Downloads/wmr-incoming");
+    let file_conn = connection.clone();
+    tokio::spawn(async move {
+        file_service::run(file_conn, inbox).await;
+    });
+
     let mut frames = helper.frames.clone();
     let mut clips = helper.clips.subscribe();
     let mut audio = helper.audio.subscribe();

@@ -1848,6 +1848,7 @@ dependencies = [
  "base64",
  "keymap",
  "proto",
+ "quinn",
  "tokio",
  "transport",
 ]
