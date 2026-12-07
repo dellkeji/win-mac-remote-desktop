@@ -237,6 +237,8 @@ struct App {
     addr_input: String,
     /// 设备列表搜索词。
     search: String,
+    /// 下一帧把焦点交给搜索框（Ctrl+F 触发）。
+    focus_search: bool,
     dialog: Option<Dialog>,
     error: Option<String>,
     identity: Identity,
@@ -280,6 +282,7 @@ impl App {
             selected: None,
             addr_input: String::new(),
             search: String::new(),
+            focus_search: false,
             dialog: None,
             error: None,
             identity,
@@ -907,7 +910,7 @@ impl App {
                 });
                 ui.add_space(6.0);
                 // 设备多了以后靠搜索定位；输入即过滤，不需要按钮。
-                ui.add(
+                let search_response = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
                         .hint_text("搜索名称或地址")
                         .background_color(FIELD_BG)
@@ -915,25 +918,87 @@ impl App {
                         .desired_width(f32::INFINITY)
                         .margin(egui::Margin::symmetric(9, 7)),
                 );
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let mut connect = None;
-                    let mut edit = None;
-                    let mut remove = None;
-                    let keyword = self.search.trim().to_lowercase();
-                    let mut matched = 0usize;
-                    for (index, host) in self.book.hosts.iter().enumerate() {
-                        if !keyword.is_empty() {
-                            let haystack = format!(
+                // Ctrl+F 聚焦搜索框；Esc 清空并退出输入。
+                if self.focus_search {
+                    search_response.request_focus();
+                    self.focus_search = false;
+                }
+                let search_focused = search_response.has_focus();
+                if search_focused && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.search.clear();
+                    search_response.surrender_focus();
+                }
+
+                // 先算出可见项，键盘上下键只在可见项之间移动。
+                let keyword = self.search.trim().to_lowercase();
+                let visible: Vec<usize> = self
+                    .book
+                    .hosts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, host)| {
+                        keyword.is_empty()
+                            || format!(
                                 "{} {} {}",
                                 host.name.to_lowercase(),
                                 host.addr.to_lowercase(),
                                 host.username.to_lowercase()
-                            );
-                            if !haystack.contains(&keyword) {
-                                continue;
-                            }
-                        }
+                            )
+                            .contains(&keyword)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+
+                // 选中项被过滤掉时必须清掉，否则回车会连到看不见的设备。
+                if self
+                    .selected
+                    .is_some_and(|current| !visible.contains(&current))
+                {
+                    self.selected = None;
+                }
+
+                let mut keyboard_connect = None;
+                let (down, up, enter) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::ArrowDown),
+                        i.key_pressed(egui::Key::ArrowUp),
+                        i.key_pressed(egui::Key::Enter),
+                    )
+                });
+                // 搜索框里按上下键：把焦点交给列表，后续按键才由列表处理。
+                if search_focused && (down || up) {
+                    search_response.surrender_focus();
+                }
+                if down || up {
+                    let position = self
+                        .selected
+                        .and_then(|current| visible.iter().position(|&index| index == current));
+                    let next = match (position, down) {
+                        (Some(at), true) => Some((at + 1).min(visible.len().saturating_sub(1))),
+                        (Some(at), false) => Some(at.saturating_sub(1)),
+                        (None, true) => Some(0),
+                        (None, false) => visible.len().checked_sub(1),
+                    };
+                    if let Some(at) = next {
+                        self.selected = visible.get(at).copied();
+                    }
+                } else if enter && !search_focused {
+                    // 搜索框聚焦时不接管 Enter：中文输入法用它确认候选词。
+                    if let Some(index) = self.selected {
+                        keyboard_connect = Some(index);
+                    }
+                }
+
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut connect = keyboard_connect;
+                    let mut edit = None;
+                    let mut remove = None;
+                    let mut matched = 0usize;
+                    for index in visible.iter().copied() {
+                        let Some(host) = self.book.hosts.get(index) else {
+                            continue;
+                        };
                         matched += 1;
                         let selected = self.selected == Some(index);
                         let response = host_row(ui, host, selected);
@@ -1817,6 +1882,10 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_provision();
         self.poll_network(ctx);
+        // Ctrl+F：聚焦设备搜索框（会话中不抢占远程键盘）。
+        if self.net.is_none() && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
+            self.focus_search = true;
+        }
         if self.net.is_some() {
             self.session_ui(ctx);
             self.sync_clipboard();
