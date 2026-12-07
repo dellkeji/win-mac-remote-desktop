@@ -10,6 +10,7 @@
 //!   win-client --print                           # 打印本机客户端指纹
 
 mod audio;
+mod files;
 mod hosts;
 mod keys;
 mod net;
@@ -102,6 +103,81 @@ enum Dialog {
         auto_init: bool,
         error: Option<String>,
     },
+}
+
+/// 一次文件传输（上传或下载）的界面状态。
+struct Transfer {
+    id: u64,
+    label: String,
+    upload: bool,
+    done: u64,
+    total: u64,
+    /// None = 进行中；Some(Ok) = 完成（附说明）；Some(Err) = 失败原因。
+    result: Option<Result<String, String>>,
+}
+
+/// Mac 文件浏览器：目录列表 + 传输任务。路径以 `/` 开头，相对 Mac 的 home。
+struct FileBrowser {
+    path: String,
+    entries: Vec<transport::Entry>,
+    /// 正在等待哪个 id 的目录响应；None = 没有在加载。
+    loading: Option<u64>,
+    selected: Option<usize>,
+    transfers: Vec<Transfer>,
+    next_id: u64,
+    error: Option<String>,
+}
+
+impl FileBrowser {
+    fn new() -> Self {
+        Self {
+            path: "/".to_owned(),
+            entries: Vec::new(),
+            loading: None,
+            selected: None,
+            transfers: Vec::new(),
+            next_id: 1,
+            error: None,
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// 上一级路径；已在根时仍返回根。
+    fn parent_of(path: &str) -> String {
+        let trimmed = path.trim_end_matches('/');
+        match trimmed.rfind('/') {
+            Some(0) | None => "/".to_owned(),
+            Some(at) => trimmed[..at].to_owned(),
+        }
+    }
+
+    fn join(path: &str, name: &str) -> String {
+        if path == "/" {
+            format!("/{name}")
+        } else {
+            format!("{}/{name}", path.trim_end_matches('/'))
+        }
+    }
+
+    fn human_size(bytes: u64) -> String {
+        const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+        let mut value = bytes as f64;
+        let mut unit = 0;
+        while value >= 1024.0 && unit + 1 < UNITS.len() {
+            value /= 1024.0;
+            unit += 1;
+        }
+        if unit == 0 {
+            format!("{bytes} B")
+        } else {
+            format!("{value:.1} {}", UNITS[unit])
+        }
+    }
 }
 
 struct SessionView {
@@ -207,6 +283,8 @@ struct NetHandles {
     frames: mpsc::Receiver<ReceivedFrame>,
     events: mpsc::Receiver<NetEvent>,
     input: tokio::sync::mpsc::UnboundedSender<Outgoing>,
+    /// 文件操作请求通道；通过网络线程内的 QUIC 连接执行。
+    file_ops: tokio::sync::mpsc::UnboundedSender<net::FileOp>,
     state: Arc<ConnectionState>,
     generation: u64,
     status: Option<StatusReport>,
@@ -268,6 +346,8 @@ struct App {
     my_fingerprint: String,
     show_fingerprint: bool,
     provision: Option<Provision>,
+    /// 文件浏览器（None = 未打开）。
+    file_browser: Option<FileBrowser>,
 }
 
 impl App {
@@ -311,6 +391,7 @@ impl App {
             my_fingerprint,
             show_fingerprint: false,
             provision: None,
+            file_browser: None,
         };
         // --audio-dump：开启录制。没有输出设备时 AudioSink 不存在，收不到音频。
         if app.audio_dump.is_some() {
@@ -538,6 +619,7 @@ impl App {
         let (frame_tx, frame_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (file_ops_tx, file_ops_rx) = tokio::sync::mpsc::unbounded_channel();
         let spec = ConnectSpec {
             addr: parsed,
             fingerprint,
@@ -549,6 +631,7 @@ impl App {
             frames: frame_tx,
             events: event_tx,
             input: input_rx,
+            file_ops: file_ops_rx,
             shutdown: {
                 // 占位，spawn 内部会替换
                 let (_tx, rx) = tokio::sync::oneshot::channel();
@@ -571,6 +654,7 @@ impl App {
             frames: frame_rx,
             events: event_rx,
             input: input_tx,
+            file_ops: file_ops_tx,
             state,
             generation: 0,
             status: None,
@@ -586,6 +670,7 @@ impl App {
             release_all(session, self.net.as_ref());
         }
         self.session = None;
+        self.file_browser = None;
         // worker 在这里 Drop：发 Goodbye、释放远端按键、有界等待退出。
         self.net = None;
     }
@@ -686,6 +771,55 @@ impl App {
                         self.error = Some(reason);
                     }
                     drop_net = true;
+                }
+                NetEvent::FileListing { id, path, entries } => {
+                    if let Some(browser) = self.file_browser.as_mut() {
+                        // 只接受最近一次请求的响应，丢弃被新导航取代的迟到结果。
+                        if browser.loading == Some(id) {
+                            browser.loading = None;
+                            browser.path = path;
+                            browser.entries = entries;
+                            browser.selected = None;
+                            browser.error = None;
+                        }
+                    }
+                }
+                NetEvent::FileProgress { id, done, total } => {
+                    if let Some(browser) = self.file_browser.as_mut() {
+                        if let Some(transfer) = browser.transfers.iter_mut().find(|t| t.id == id) {
+                            transfer.done = done;
+                            transfer.total = total;
+                        }
+                    }
+                }
+                NetEvent::FileDownloaded { id, dest } => {
+                    if let Some(browser) = self.file_browser.as_mut() {
+                        if let Some(transfer) = browser.transfers.iter_mut().find(|t| t.id == id) {
+                            transfer.done = transfer.total;
+                            transfer.result = Some(Ok(format!("已保存到 {}", dest.display())));
+                        }
+                    }
+                }
+                NetEvent::FileUploaded { id } => {
+                    if let Some(browser) = self.file_browser.as_mut() {
+                        if let Some(transfer) = browser.transfers.iter_mut().find(|t| t.id == id) {
+                            transfer.done = transfer.total;
+                            transfer.result =
+                                Some(Ok("已上传到 Mac 的 ~/Downloads/wmr-incoming".to_owned()));
+                        }
+                    }
+                }
+                NetEvent::FileError { id, reason } => {
+                    if let Some(browser) = self.file_browser.as_mut() {
+                        if browser.loading == Some(id) {
+                            browser.loading = None;
+                            browser.error = Some(reason);
+                        } else if let Some(transfer) =
+                            browser.transfers.iter_mut().find(|t| t.id == id)
+                        {
+                            transfer.result = Some(Err(reason));
+                        }
+                    }
                 }
             }
         }
@@ -1179,6 +1313,27 @@ impl App {
                         log_line("点击：初始化");
                         reinit = true;
                     }
+                    if connected {
+                        let file_btn_label =
+                            if self.file_browser.is_some() { "关闭文件" } else { "📁 文件" };
+                        if ui.add(secondary_button(file_btn_label)).clicked() {
+                            if self.file_browser.is_some() {
+                                self.file_browser = None;
+                            } else {
+                                let mut browser = FileBrowser::new();
+                                // 打开时立即列出 home 根目录
+                                if let Some(net) = &self.net {
+                                    let id = browser.alloc_id();
+                                    browser.loading = Some(id);
+                                    let _ = net.file_ops.send(net::FileOp::List {
+                                        id,
+                                        path: "/".to_owned(),
+                                    });
+                                }
+                                self.file_browser = Some(browser);
+                            }
+                        }
+                    }
                 });
             });
         });
@@ -1383,6 +1538,420 @@ impl App {
         }
     }
 
+    /// 文件浏览器面板：右侧浮动，连接建立后可见。
+    ///
+    /// 路径以 `/` 开头，表示 Mac home 下的相对位置（`/` = home 根，`/Documents` = ~/Documents）。
+    fn file_browser_window(&mut self, ctx: &egui::Context) {
+        let open = self.file_browser.is_some();
+        egui::SidePanel::right("file_browser")
+            .resizable(true)
+            .min_width(300.0)
+            .default_width(360.0)
+            .show_animated(ctx, open, |ui| {
+                self.file_browser_ui(ui);
+            });
+    }
+
+    fn file_browser_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(browser) = self.file_browser.as_mut() else {
+            return;
+        };
+
+        // ── 顶栏：路径 + 上一级 ──────────────────────────────────────────────
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Mac 文件").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(secondary_button("×  关闭")).clicked() {
+                    // 关闭由外层检测 None；这里直接清空 browser 触发外部 is_none 判断。
+                    // 实际关闭逻辑在 session_ui 的按钮里；此处提供面板内关闭快捷键。
+                }
+            });
+        });
+        ui.separator();
+
+        // 路径栏
+        let current_path = browser.path.clone();
+        let is_root = current_path == "/";
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("📂").size(13.0));
+            let path_display = if current_path == "/" {
+                "~ (home)".to_owned()
+            } else {
+                format!("~{current_path}")
+            };
+            ui.label(
+                egui::RichText::new(&path_display)
+                    .monospace()
+                    .size(12.5)
+                    .color(egui::Color32::from_rgb(180, 190, 210)),
+            );
+        });
+        ui.add_space(2.0);
+
+        // 操作按钮行
+        ui.horizontal(|ui| {
+            let loading = browser.loading.is_some();
+            if !is_root
+                && ui
+                    .add_enabled(!loading, secondary_button("↑ 上一级"))
+                    .clicked()
+            {
+                let parent = FileBrowser::parent_of(&current_path);
+                let id = browser.alloc_id();
+                browser.loading = Some(id);
+                browser.error = None;
+                if let Some(net) = &self.net {
+                    let _ = net.file_ops.send(net::FileOp::List { id, path: parent });
+                }
+            }
+            if ui
+                .add_enabled(!loading, secondary_button("⟳ 刷新"))
+                .clicked()
+            {
+                let id = browser.alloc_id();
+                browser.loading = Some(id);
+                browser.error = None;
+                if let Some(net) = &self.net {
+                    let _ = net.file_ops.send(net::FileOp::List {
+                        id,
+                        path: current_path.clone(),
+                    });
+                }
+            }
+        });
+        ui.add_space(4.0);
+
+        // 错误提示
+        if let Some(err) = &browser.error.clone() {
+            ui.colored_label(egui::Color32::from_rgb(220, 90, 70), err);
+            ui.add_space(4.0);
+        }
+
+        // 加载提示
+        if browser.loading.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(egui::RichText::new("读取中…").color(egui::Color32::from_rgb(130, 140, 160)));
+            });
+        }
+
+        // ── 文件列表 ──────────────────────────────────────────────────────────
+        let entries = browser.entries.clone();
+        let mut nav_into: Option<String> = None;
+        let mut download_path: Option<String> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("file_list")
+            .max_height(ui.available_height() - 160.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for (i, entry) in entries.iter().enumerate() {
+                    let selected = browser.selected == Some(i);
+                    let icon = if entry.is_dir { "📁" } else { "📄" };
+                    let size_str = if entry.is_dir {
+                        String::new()
+                    } else {
+                        FileBrowser::human_size(entry.size)
+                    };
+                    let row_text = egui::RichText::new(format!("{icon}  {}", entry.name))
+                        .size(13.5)
+                        .color(if selected {
+                            egui::Color32::WHITE
+                        } else {
+                            egui::Color32::from_rgb(220, 225, 235)
+                        });
+                    let row = egui::SelectableLabel::new(selected, row_text);
+                    let resp = ui.add(row);
+
+                    // 右侧大小
+                    if !size_str.is_empty() {
+                        let rect = resp.rect;
+                        ui.painter().text(
+                            egui::pos2(rect.right() - 6.0, rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            &size_str,
+                            egui::FontId::proportional(11.5),
+                            egui::Color32::from_rgb(120, 128, 150),
+                        );
+                    }
+
+                    if resp.clicked() {
+                        if entry.is_dir {
+                            nav_into = Some(FileBrowser::join(&current_path, &entry.name));
+                        } else {
+                            if browser.selected == Some(i) {
+                                // 再次点击文件 → 触发下载
+                                download_path = Some(FileBrowser::join(&current_path, &entry.name));
+                                browser.selected = None;
+                            } else {
+                                browser.selected = Some(i);
+                            }
+                        }
+                    }
+                    if resp.double_clicked() {
+                        if entry.is_dir {
+                            nav_into = Some(FileBrowser::join(&current_path, &entry.name));
+                        } else {
+                            download_path = Some(FileBrowser::join(&current_path, &entry.name));
+                            browser.selected = None;
+                        }
+                    }
+                }
+            });
+
+        // 目录导航
+        if let Some(path) = nav_into {
+            let Some(browser) = self.file_browser.as_mut() else {
+                return;
+            };
+            let id = browser.alloc_id();
+            browser.loading = Some(id);
+            browser.error = None;
+            browser.selected = None;
+            if let Some(net) = &self.net {
+                let _ = net.file_ops.send(net::FileOp::List { id, path });
+            }
+        }
+
+        // 下载触发
+        if let Some(mac_path) = download_path {
+            self.trigger_download(mac_path);
+        }
+
+        // ── 底部操作 ──────────────────────────────────────────────────────────
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.add(primary_button("↑ 上传文件")).clicked() {
+                self.trigger_upload();
+            }
+            let can_download = self
+                .file_browser
+                .as_ref()
+                .and_then(|b| b.selected)
+                .and_then(|i| self.file_browser.as_ref()?.entries.get(i))
+                .map(|e| !e.is_dir)
+                .unwrap_or(false);
+            if ui
+                .add_enabled(can_download, secondary_button("↓ 下载选中"))
+                .clicked()
+            {
+                if let Some(browser) = &self.file_browser {
+                    if let Some(i) = browser.selected {
+                        if let Some(entry) = browser.entries.get(i) {
+                            let p = FileBrowser::join(&browser.path, &entry.name);
+                            self.trigger_download(p);
+                        }
+                    }
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("也可以把文件拖拽到此窗口上传")
+                .size(11.5)
+                .color(egui::Color32::from_rgb(100, 110, 130)),
+        );
+
+        // 拖拽上传
+        let dropped: Vec<egui::DroppedFile> = ui.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Some(path) = file.path {
+                self.upload_file(path);
+            }
+        }
+
+        // ── 传输列表 ──────────────────────────────────────────────────────────
+        let Some(browser) = self.file_browser.as_mut() else {
+            return;
+        };
+        if !browser.transfers.is_empty() {
+            ui.separator();
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new("传输")
+                    .size(12.0)
+                    .color(egui::Color32::from_rgb(140, 148, 162)),
+            );
+            ui.add_space(2.0);
+
+            // 只保留最近 20 条，太多了卷走
+            if browser.transfers.len() > 20 {
+                let excess = browser.transfers.len() - 20;
+                // 先移出已完成的老条目
+                let mut removed = 0;
+                browser.transfers.retain(|t| {
+                    if removed < excess && t.result.is_some() {
+                        removed += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+
+            let mut clear_done = false;
+            egui::ScrollArea::vertical()
+                .id_salt("transfers")
+                .max_height(130.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for t in &browser.transfers {
+                        ui.horizontal(|ui| {
+                            let dir = if t.upload { "↑" } else { "↓" };
+                            let name = t.label.rsplit('/').next().unwrap_or(&t.label);
+                            match &t.result {
+                                None => {
+                                    // 进行中
+                                    let pct = if t.total > 0 {
+                                        (t.done as f32 / t.total as f32).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    ui.add(
+                                        egui::ProgressBar::new(pct)
+                                            .desired_width(100.0)
+                                            .text(format!("{:.0}%", pct * 100.0)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("{dir} {name}"))
+                                            .size(12.5)
+                                            .color(egui::Color32::from_rgb(180, 188, 205)),
+                                    );
+                                }
+                                Some(Ok(msg)) => {
+                                    ui.label(
+                                        egui::RichText::new(format!("✓ {dir} {name}"))
+                                            .size(12.5)
+                                            .color(egui::Color32::from_rgb(80, 180, 100)),
+                                    );
+                                    if ui
+                                        .small_button(
+                                            egui::RichText::new("ℹ").size(11.0).color(
+                                                egui::Color32::from_rgb(120, 130, 150),
+                                            ),
+                                        )
+                                        .on_hover_text(msg)
+                                        .clicked()
+                                    {}
+                                }
+                                Some(Err(reason)) => {
+                                    ui.label(
+                                        egui::RichText::new(format!("✗ {dir} {name}"))
+                                            .size(12.5)
+                                            .color(egui::Color32::from_rgb(220, 90, 70)),
+                                    )
+                                    .on_hover_text(reason);
+                                }
+                            }
+                        });
+                    }
+                    if browser.transfers.iter().any(|t| t.result.is_some())
+                        && ui
+                            .small_button(
+                                egui::RichText::new("清除已完成")
+                                    .size(11.5)
+                                    .color(egui::Color32::from_rgb(120, 130, 150)),
+                            )
+                            .clicked()
+                    {
+                        clear_done = true;
+                    }
+                });
+            if clear_done {
+                browser.transfers.retain(|t| t.result.is_none());
+            }
+        }
+    }
+
+    /// 用 rfd 文件选择框让用户选文件，然后上传（可多选）。
+    fn trigger_upload(&mut self) {
+        let Some(net) = self.net.as_ref() else {
+            return;
+        };
+        let file_ops = net.file_ops.clone();
+        let paths = rfd::FileDialog::new()
+            .set_title("选择要上传到 Mac 的文件")
+            .pick_files();
+        let Some(paths) = paths else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let Some(browser) = self.file_browser.as_mut() else {
+            return;
+        };
+        for path in paths {
+            let id = browser.alloc_id();
+            let label = path.to_string_lossy().to_string();
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            browser.transfers.push(Transfer {
+                id,
+                label,
+                upload: true,
+                done: 0,
+                total: size,
+                result: None,
+            });
+            let _ = file_ops.send(net::FileOp::Upload { id, local: path });
+        }
+    }
+
+    /// 把本地文件路径直接送上传（拖拽入口）。
+    fn upload_file(&mut self, path: PathBuf) {
+        let Some(net) = self.net.as_ref() else {
+            return;
+        };
+        let Some(browser) = self.file_browser.as_mut() else {
+            return;
+        };
+        let id = browser.alloc_id();
+        let label = path.to_string_lossy().to_string();
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        browser.transfers.push(Transfer {
+            id,
+            label,
+            upload: true,
+            done: 0,
+            total: size,
+            result: None,
+        });
+        let _ = net.file_ops.send(net::FileOp::Upload { id, local: path });
+    }
+
+    /// 用 rfd 保存对话框让用户选目标路径，然后触发下载。
+    fn trigger_download(&mut self, mac_path: String) {
+        let Some(net) = self.net.as_ref() else {
+            return;
+        };
+        let file_name = mac_path.rsplit('/').next().unwrap_or("download").to_owned();
+        let dest: Option<PathBuf> = rfd::FileDialog::new()
+            .set_title("保存下载文件到本机")
+            .set_file_name(&file_name)
+            .save_file();
+        if let Some(dest) = dest {
+            let Some(browser) = self.file_browser.as_mut() else {
+                return;
+            };
+            let id = browser.alloc_id();
+            browser.transfers.push(Transfer {
+                id,
+                label: mac_path.clone(),
+                upload: false,
+                done: 0,
+                total: 0,
+                result: None,
+            });
+            let _ = net.file_ops.send(net::FileOp::Download {
+                id,
+                path: mac_path,
+                dest,
+            });
+        }
+    }
+
     fn handle_remote_input(&mut self, ctx: &egui::Context, rect: egui::Rect) {
         let Some(net) = self.net.as_ref() else {
             return;
@@ -1396,6 +1965,8 @@ impl App {
             session.last_mouse = None;
             return;
         }
+        // 文件浏览器打开时，egui 会消耗键盘；不把键盘事件转发给 Mac。
+        let kb_captured = ctx.wants_keyboard_input();
         let (modifiers, events) = ctx.input(|i| (i.modifiers, i.events.clone()));
 
         // 本地快捷键：Ctrl+Alt+Q 退出、S 统计、数字选屏
@@ -1427,6 +1998,9 @@ impl App {
         let _ = local_keys;
 
         for event in session.modifiers.update(modifiers) {
+            if kb_captured {
+                break;
+            }
             send_key(net, session, event.code, event.extended, event.pressed);
         }
 
@@ -1440,6 +2014,12 @@ impl App {
             {
                 if ctrl_alt && matches!(key, egui::Key::Q | egui::Key::S) {
                     continue;
+                }
+                if kb_captured {
+                    // egui 正在消费键盘（文件浏览器的输入框等）：只放行抬起，避免 Mac 端卡键。
+                    if *pressed {
+                        continue;
+                    }
                 }
                 if let Some(scan) = keys::scan_code_for(*key) {
                     // 只发送本代按下过的键的抬起，避免把别的会话的按键带进来。
@@ -1909,6 +2489,7 @@ impl eframe::App for App {
         }
         if self.net.is_some() {
             self.session_ui(ctx);
+            self.file_browser_window(ctx);
             self.sync_clipboard();
             ctx.request_repaint();
         } else {

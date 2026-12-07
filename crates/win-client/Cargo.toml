@@ -16,6 +16,7 @@ transport.workspace = true
 keymap.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
+quinn.workspace = true
 openh264 = "0.6"
 arboard = "3"
 cpal = "0.15"
@@ -25,3 +26,4 @@ tar = "0.4"
 flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rfd = "0.15"

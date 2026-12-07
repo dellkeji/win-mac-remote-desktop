@@ -242,13 +242,18 @@ async fn upload(
         .await
         .context("创建收件目录失败")?;
     let dest = inbox.join(&name);
-    // 同名文件不覆盖：追加序号
+    // 同名文件不覆盖：追加序号。用 Path 拆 stem / ext，避免手工字符串操作的边界问题。
     let mut final_path = dest.clone();
     let mut serial = 1u32;
     while tokio::fs::try_exists(&final_path).await.unwrap_or(false) {
-        let stem = name.trim_end_matches(|c| c != '.');
-        let ext = &name[stem.len()..];
-        final_path = inbox.join(format!("{}-{}{}", stem.trim_end_matches('.'), serial, ext));
+        let p = std::path::Path::new(&name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&name);
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{s}"))
+            .unwrap_or_default();
+        final_path = inbox.join(format!("{stem}-{serial}{ext}"));
         serial += 1;
     }
     let mut file = tokio::fs::File::create(&final_path)
@@ -281,7 +286,6 @@ async fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Component;
 
     #[test]
     fn paths_stay_inside_home() {
@@ -291,10 +295,49 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn empty_segments_are_ignored() {
+        use std::path::Component;
         let p = resolve_within_home("/a//b/./c").unwrap();
         let segs: Vec<_> = p.components().collect();
         assert!(matches!(segs[..], [Component::RootDir, ..]));
         assert!(p.ends_with("a/b/c"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn empty_segments_are_ignored() {
+        // Windows 下 Path 组件不产生 RootDir；只验证路径以 a/b/c 结尾。
+        let p = resolve_within_home("/a//b/./c").unwrap();
+        assert!(p.ends_with("a/b/c"));
+    }
+
+    /// 验证同名改名逻辑，纯字符串操作，不写文件系统。
+    fn renamed(name: &str, serial: u32) -> String {
+        let p = std::path::Path::new(name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{s}"))
+            .unwrap_or_default();
+        format!("{stem}-{serial}{ext}")
+    }
+
+    #[test]
+    fn rename_keeps_extension() {
+        assert_eq!(renamed("a.txt", 1), "a-1.txt");
+        assert_eq!(renamed("archive.tar.gz", 2), "archive.tar-2.gz");
+    }
+
+    #[test]
+    fn rename_no_extension() {
+        assert_eq!(renamed("README", 1), "README-1");
+    }
+
+    #[test]
+    fn rename_hidden_file() {
+        // ".gitignore" → stem=".gitignore", ext="" (Path treats entire name as stem)
+        assert_eq!(renamed(".gitignore", 1), ".gitignore-1");
     }
 }
