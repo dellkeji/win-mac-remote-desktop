@@ -142,7 +142,19 @@ cargo build --release -p win-client
 
 无论哪种方式，首次连接都会自动记住该 Mac 的证书指纹，之后指纹变化会拒绝连接。
 
-**命令行直连**（自动化用）：`--addr <IP:端口> [--username <用户名>] [--password <密码>] [--bitrate 20000] [--display N] [--snapshot 文件 秒数]`。
+**命令行直连**（自动化用）：`--addr <IP:端口> [--username <用户名>] [--password <密码>] [--bitrate 20000] [--display N] [--snapshot 文件 秒数] [--audio-dump 文件 秒数]`。
+
+`--audio-dump` 把收到的音频写成 WAV 并打印客观指标，用于**没有耳朵也能判断音频链路**：
+
+```bash
+win-client.exe --addr 192.168.1.10 --username macuser --password <密码> \
+  --audio-dump audio.wav 14
+# 音频已写入 audio.wav：时长 13.84s，RMS -34.8 dBFS，峰值 -14.1 dBFS，欠载 0 次
+# 判定：数据有声音且欠载正常，链路通畅。
+```
+
+判定依据：`RMS ≤ -60 dBFS` 视为静音（Mac 没在播或采集异常）；欠载次数远大于时长×10 说明缓冲不足、会断续。
+该指标只能证明**音频已解码并持续送进输出设备**，无法证明扬声器没被静音或音量被调到 0。
 
 窗口出现后**点一下窗口**让它获得焦点，键鼠才会转发。
 

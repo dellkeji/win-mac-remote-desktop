@@ -41,6 +41,7 @@ struct Cli {
     password: Option<String>,
     username: Option<String>,
     snapshot: Option<(PathBuf, u64)>,
+    audio_dump: Option<(PathBuf, u64)>,
     bitrate: Option<u32>,
     display: u8,
     print: bool,
@@ -67,6 +68,11 @@ impl Cli {
                     let path = PathBuf::from(args.next().context("--snapshot 缺少路径")?);
                     let seconds = args.next().context("--snapshot 缺少秒数")?.parse()?;
                     cli.snapshot = Some((path, seconds));
+                }
+                "--audio-dump" => {
+                    let path = PathBuf::from(args.next().context("--audio-dump 缺少路径")?);
+                    let seconds = args.next().context("--audio-dump 缺少秒数")?.parse()?;
+                    cli.audio_dump = Some((path, seconds));
                 }
                 other => bail!("未知参数 {other}"),
             }
@@ -252,6 +258,7 @@ struct App {
     last_clipboard_poll: Instant,
     show_stats: bool,
     snapshot: Option<(PathBuf, u64)>,
+    audio_dump: Option<(PathBuf, u64)>,
     snapshot_start: Instant,
     bitrate: u32,
     pending_display: u8,
@@ -295,6 +302,7 @@ impl App {
             last_clipboard_poll: Instant::now(),
             show_stats: false,
             snapshot: cli.snapshot.clone(),
+            audio_dump: cli.audio_dump.clone(),
             snapshot_start: Instant::now(),
             bitrate: cli.bitrate.unwrap_or(DEFAULT_BITRATE_KBPS),
             pending_display: cli.display,
@@ -304,6 +312,19 @@ impl App {
             show_fingerprint: false,
             provision: None,
         };
+        // --audio-dump：开启录制。没有输出设备时 AudioSink 不存在，收不到音频。
+        if app.audio_dump.is_some() {
+            match app.audio_sink.as_mut() {
+                Some(sink) => sink.enable_recording(),
+                None => {
+                    // 自动化参数，直接失败比等几十秒再报"没收到音频"更有用。
+                    eprintln!(
+                        "错误：没有可用的音频输出设备，无法录制；请确认本机有播放设备且未被独占"
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
         // 命令行直连
         if let Some(addr) = cli.addr {
             let password = cli.password.unwrap_or_default();
@@ -1897,6 +1918,42 @@ impl eframe::App for App {
         self.dialogs(ctx);
         self.provision_window(ctx);
 
+        // 自动化：到时间把收到的音频写成 WAV 并退出，便于脱离听觉验证。
+        if let Some((path, seconds)) = self.audio_dump.clone() {
+            if self.snapshot_start.elapsed() >= Duration::from_secs(seconds) {
+                let underruns = self
+                    .audio_sink
+                    .as_ref()
+                    .map(|sink| sink.underruns())
+                    .unwrap_or(0);
+                let summary = self
+                    .audio_sink
+                    .as_ref()
+                    .and_then(|sink| sink.write_recording(&path));
+                match summary {
+                    Some(summary) => {
+                        println!(
+                            "音频已写入 {}：时长 {:.2}s，RMS {:.1} dBFS，峰值 {:.1} dBFS，欠载 {} 次{}",
+                            path.display(),
+                            summary.seconds,
+                            summary.rms_dbfs,
+                            summary.peak_dbfs,
+                            underruns,
+                            if summary.truncated { "（超过 60 秒已截断）" } else { "" }
+                        );
+                        if summary.rms_dbfs <= -60.0 {
+                            println!("判定：基本是静音。Mac 端可能没有正在播放的声音，或采集侧未取到音频。");
+                        } else if underruns > summary.seconds as u64 * 10 {
+                            println!("判定：有声但欠载偏多，播放可能断续（缓冲不足或网络抖动）。");
+                        } else {
+                            println!("判定：数据有声音且欠载正常，链路通畅。");
+                        }
+                    }
+                    None => println!("没有收到任何音频：检查 Mac 端是否在播放、以及权限是否正常。"),
+                }
+                std::process::exit(0);
+            }
+        }
         // 自动化：到时间写一帧画面并退出
         if let Some((path, seconds)) = self.snapshot.clone() {
             if self.snapshot_start.elapsed() >= Duration::from_secs(seconds) {
