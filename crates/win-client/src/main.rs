@@ -2058,8 +2058,6 @@ impl App {
             session.last_mouse = None;
             return;
         }
-        // 文件浏览器打开时，egui 会消耗键盘；不把键盘事件转发给 Mac。
-        let kb_captured = ctx.wants_keyboard_input();
         let (modifiers, events) = ctx.input(|i| (i.modifiers, i.events.clone()));
 
         // 本地快捷键：Ctrl+Alt+Q 退出、S 统计、数字选屏
@@ -2091,9 +2089,6 @@ impl App {
         let _ = local_keys;
 
         for event in session.modifiers.update(modifiers) {
-            if kb_captured {
-                break;
-            }
             send_key(net, session, event.code, event.extended, event.pressed);
         }
 
@@ -2107,12 +2102,6 @@ impl App {
             {
                 if ctrl_alt && matches!(key, egui::Key::Q | egui::Key::S) {
                     continue;
-                }
-                if kb_captured {
-                    // egui 正在消费键盘（文件浏览器的输入框等）：只放行抬起，避免 Mac 端卡键。
-                    if *pressed {
-                        continue;
-                    }
                 }
                 if let Some(scan) = keys::scan_code_for(*key) {
                     // 只发送本代按下过的键的抬起，避免把别的会话的按键带进来。

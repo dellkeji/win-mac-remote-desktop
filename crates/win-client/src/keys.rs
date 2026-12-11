@@ -140,7 +140,9 @@ impl ModifierTracker {
             (modifiers.ctrl, CTRL, false),
             (modifiers.shift, SHIFT, false),
             (modifiers.alt, ALT, false),
-            (modifiers.mac_cmd || modifiers.command, SUPER, true),
+            // 只用物理 Win 键映射到 Command。egui 在 Windows 上把 command 设成 ctrl，
+            // 用 `mac_cmd || command` 会让按 Ctrl 时同时发出 Ctrl 和 Cmd。
+            (modifiers.mac_cmd, SUPER, true),
         ];
         let mut events = Vec::new();
         for (active, code, extended) in wanted {
@@ -220,10 +222,10 @@ mod tests {
     }
 
     #[test]
-    fn command_maps_to_windows_key_with_extended_flag() {
+    fn win_key_maps_to_mac_command_with_extended_flag() {
         let mut tracker = ModifierTracker::default();
         let events = tracker.update(egui::Modifiers {
-            command: true,
+            mac_cmd: true,
             ..Default::default()
         });
         assert_eq!(
@@ -236,6 +238,25 @@ mod tests {
         );
         assert_eq!(tracker.release_all().len(), 1);
         assert!(tracker.release_all().is_empty());
+    }
+
+    #[test]
+    fn ctrl_does_not_send_command() {
+        let mut tracker = ModifierTracker::default();
+        // Windows 上 egui 的 command 等于 ctrl；不能因此额外发出 Win/Cmd。
+        let events = tracker.update(egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            events,
+            vec![KeyEvent {
+                code: CTRL,
+                extended: false,
+                pressed: true
+            }]
+        );
     }
 
     #[test]
