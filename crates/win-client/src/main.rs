@@ -241,6 +241,7 @@ impl Default for SessionView {
 enum ProvisionKind {
     Init,
     Diagnose,
+    Update,
 }
 
 struct Provision {
@@ -255,6 +256,8 @@ struct Provision {
     fingerprint: Option<Fingerprint>,
     /// 结果里的错误已转成字符串：anyhow::Error 不能 Clone，而这里需要按帧读取。
     finished: Option<Result<String, String>>,
+    /// 结果是否已经处理过（日志/报错只做一次）。
+    announced: bool,
 }
 
 impl Provision {
@@ -357,6 +360,8 @@ struct App {
     restart_last: Option<Instant>,
     /// 「地址簿里没有密码」只提示一次。
     restart_warned: bool,
+    /// 正在等用户确认是否更新 Mac 端。
+    confirm_update: bool,
     /// 这次重启是切回窗口时补的，可以跳过 2 分钟冷却。
     restart_force: bool,
     /// 上一帧窗口是否聚焦，用于识别“切回来”这个动作。
@@ -410,6 +415,7 @@ impl App {
             restart_tries: 0,
             restart_last: None,
             restart_warned: false,
+            confirm_update: false,
             restart_force: false,
             was_focused: true,
         };
@@ -470,6 +476,7 @@ impl App {
             password,
             fingerprint,
             finished: None,
+            announced: false,
         });
     }
 
@@ -528,6 +535,19 @@ impl App {
                     ));
                 }
             }
+            (ProvisionKind::Update, Ok(message)) => {
+                if !provision.announced {
+                    provision.announced = true;
+                    log_line(&message);
+                }
+            }
+            (ProvisionKind::Update, Err(error)) => {
+                if !provision.announced {
+                    provision.announced = true;
+                    log_line(&format!("更新 Mac 端失败：{error}"));
+                    self.error = Some(format!("更新 Mac 端失败：{error}"));
+                }
+            }
         }
     }
 
@@ -537,13 +557,14 @@ impl App {
         };
         let running = provision.running();
         let diagnostic = provision.kind == ProvisionKind::Diagnose;
+        let title = match provision.kind {
+            ProvisionKind::Diagnose => "诊断信息",
+            ProvisionKind::Update => "更新 Mac 端",
+            ProvisionKind::Init => "正在初始化 Mac",
+        };
         let mut connect_anyway = false;
         let mut dismiss = false;
-        egui::Window::new(if diagnostic {
-            "诊断信息"
-        } else {
-            "正在初始化 Mac"
-        })
+        egui::Window::new(title)
         .collapsible(false)
         .resizable(true)
         .default_width(720.0)
@@ -552,10 +573,10 @@ impl App {
             if running {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(if diagnostic {
-                        "正在收集 Mac 端状态…"
-                    } else {
-                        "正在通过 SSH 构建并启动服务，可能需要 1–2 分钟…"
+                    ui.label(match provision.kind {
+                        ProvisionKind::Diagnose => "正在收集 Mac 端状态…",
+                        ProvisionKind::Update => "正在上传并替换 Mac 端安装包…",
+                        ProvisionKind::Init => "正在通过 SSH 构建并启动服务，可能需要 1–2 分钟…",
                     });
                 });
             } else if diagnostic {
@@ -574,11 +595,24 @@ impl App {
                         ui.monospace(line);
                     }
                 });
+            if let Some(finished) = &provision.finished {
+                ui.add_space(4.0);
+                match finished {
+                    Ok(message) => ui.colored_label(
+                        egui::Color32::from_rgb(32, 150, 86),
+                        format!("✓ {message}"),
+                    ),
+                    Err(error) => ui.colored_label(
+                        egui::Color32::from_rgb(198, 62, 62),
+                        format!("✗ {error}"),
+                    ),
+                };
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 if !running {
-                    // 诊断没有可连接的意义，不提供这个按钮，避免误触发出一次空凭据连接。
-                    if !diagnostic && ui.button("仍然连接").clicked() {
+                    // 只有初始化需要"仍然连接"；诊断只读，更新会自动重连。
+                    if provision.kind == ProvisionKind::Init && ui.button("仍然连接").clicked() {
                         connect_anyway = true;
                     }
                     if ui.button("关闭").clicked() {
@@ -762,6 +796,68 @@ impl App {
             Ok(message) => log_line(&message),
             Err(error) => log_line(&format!("自动重启失败：{error:#}")),
         }
+    }
+
+    /// 上传本机安装包并重启 Mac 端服务（不改认证配置、不改启动参数）。
+    fn start_update(&mut self) {
+        let Some(net) = self.net.as_ref() else {
+            self.error = Some("更新 Mac 端需要先连接".to_owned());
+            return;
+        };
+        let addr = net.host_addr.clone();
+        let (username, password, fingerprint) =
+            match self.book.hosts.iter().find(|host| host.addr == addr) {
+                Some(host) => (
+                    host.username.clone(),
+                    host.password.clone().unwrap_or_default(),
+                    host.fingerprint
+                        .as_deref()
+                        .and_then(|hex| Fingerprint::parse_hex(hex).ok()),
+                ),
+                None => {
+                    self.error = Some("地址簿里没有这台设备".to_owned());
+                    return;
+                }
+            };
+        let host_index = self
+            .book
+            .hosts
+            .iter()
+            .position(|host| host.addr == addr)
+            .unwrap_or(usize::MAX);
+        if username.is_empty() || password.is_empty() {
+            self.error = Some("更新需要该设备的用户名和密码，请先在登录时勾选「记住密码」".to_owned());
+            return;
+        }
+        let Some(app) = provision::find_app_bundle() else {
+            self.error =
+                Some("没有找到 WinMacRemoteAgent.app，把它放在客户端同目录或 dist/ 下".to_owned());
+            return;
+        };
+        let (line_tx, line_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        log_line(&format!("更新 Mac 端：上传 {}", app.display()));
+        provision::spawn_update_app(
+            addr.clone(),
+            username.clone(),
+            password.clone(),
+            app,
+            line_tx,
+            result_tx,
+        );
+        self.provision = Some(Provision {
+            kind: ProvisionKind::Update,
+            lines: line_rx,
+            result: result_rx,
+            log: vec!["[update] 通过 SSH 上传安装包…".to_owned()],
+            host_index,
+            addr,
+            username,
+            password,
+            fingerprint,
+            finished: None,
+            announced: false,
+        });
     }
 
     fn poll_network(&mut self, ctx: &egui::Context) {        if let Some(sink) = &self.audio_sink {
@@ -1364,6 +1460,7 @@ impl App {
         let detail = net.detail.clone();
         let addr = net.host_addr.clone();
         let restarting = self.restart_rx.is_some();
+        let has_bundle = provision::find_app_bundle().is_some();
         let mut reinit = false;
         let mut diagnose = false;
 
@@ -1416,6 +1513,15 @@ impl App {
                     if ui.add(secondary_button("诊断")).clicked() {
                         log_line("点击：诊断");
                         diagnose = true;
+                    }
+                    if connected
+                        && has_bundle
+                        && ui
+                            .add(secondary_button("更新 Mac 端"))
+                            .on_hover_text("上传本机安装包到 Mac 并重启服务，连接会短暂中断")
+                            .clicked()
+                    {
+                        self.confirm_update = true;
                     }
                     if !connected && ui.add(secondary_button("初始化这台 Mac")).clicked() {
                         log_line("点击：初始化");
@@ -1606,6 +1712,7 @@ impl App {
                     password: String::new(),
                     fingerprint: None,
                     finished: None,
+                    announced: false,
                 });
             }
         }
@@ -2787,6 +2894,49 @@ impl eframe::App for App {
 
 impl App {
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.confirm_update {
+            let mut start = false;
+            let mut cancel = false;
+            let close = modal(ctx, "更新 Mac 端", 520.0, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "将把本机的 WinMacRemoteAgent.app 上传到 Mac，替换后重启服务。",
+                    )
+                    .color(TEXT_MAIN),
+                );
+                ui.label(
+                    egui::RichText::new("认证配置和启动参数保持不变；连接会中断几秒后自动重连。")
+                        .size(12.5)
+                        .color(TEXT_WEAK),
+                );
+                if let Some(app) = provision::find_app_bundle() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(app.display().to_string())
+                            .monospace()
+                            .size(12.0)
+                            .color(TEXT_WEAK),
+                    );
+                }
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary_button("更新")).clicked() {
+                        start = true;
+                    }
+                    if ui.add(secondary_button("取消")).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if close || cancel {
+                self.confirm_update = false;
+            }
+            if start {
+                self.confirm_update = false;
+                self.start_update();
+            }
+        }
+
         if self.show_fingerprint {
             let fingerprint = self.my_fingerprint.clone();
             let command =

@@ -206,6 +206,15 @@ win-client.exe --addr 192.168.1.10 --username macuser --password <密码> \
 - 画面里是本地普通箭头，**不随 Mac 上的光标形状变化**（文本框里不会变成 I 形）。
 - 地址簿保存在 `%USERPROFILE%\.config\win-mac-remote\hosts.json`，与客户端身份文件同目录。**勾选"记住密码"时密码是明文存放的**，不要把该文件放到共享目录。
 
+**更新 Mac 端（会话中）**
+
+连上以后顶栏点「更新 Mac 端」，会用地址簿里的账号密码通过 SSH 上传客户端同目录（或 `dist/`）里的 `WinMacRemoteAgent.app`，验签后替换 `~/win-mac-remote/dist/` 下的旧包并重启服务。
+
+- 不改认证配置、不改 LaunchAgent 的启动参数（端口、分辨率、虚拟屏设置都沿用）。
+- 旧包保留为 `WinMacRemoteAgent.app.previous`，替换后验签失败会自动回滚。
+- 需要地址簿里保存了该 Mac 的用户名和密码；没有时会提示，不会执行。
+- 服务重启会让当前连接断开几秒，客户端自动重连。
+
 **权限变动后自动重启服务**
 
 macOS 把录屏授权缓存在进程内：在系统设置里授权后，不重启 agent 就一直读不到新授权（表现为 `MISSING SCREEN CAPTURE PERMISSION`，画面黑）。客户端连上后如果发现这个状态，会用地址簿里保存的账号密码通过 SSH 自动执行：

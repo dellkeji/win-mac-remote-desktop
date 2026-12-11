@@ -330,6 +330,88 @@ bash "$HOME/win-mac-remote/scripts/mac/install.sh" --no-build
     Ok("已上传并安装".to_owned())
 }
 
+/// 只更新已部署的 App：替换 `dist/WinMacRemoteAgent.app` 后重启 LaunchAgent。
+///
+/// 与初始化不同，这里**不改认证配置、不改启动参数**（沿用现有 plist），
+/// 并把旧包留成 `.previous` 便于回滚；替换后验签失败会自动恢复。
+pub async fn update_app(
+    address: &str,
+    username: &str,
+    password: &str,
+    app_dir: &std::path::Path,
+    mut on_line: impl FnMut(&str),
+) -> Result<String> {
+    let host = ssh_host(address);
+    let archive = build_bundle(app_dir)?;
+    on_line(&format!(
+        "[update] 上传 {}（{:.1} MB）",
+        app_dir.display(),
+        archive.len() as f64 / 1_048_576.0
+    ));
+    let encoded = base64_encode(&archive);
+
+    const APPLY: &str = r#"set -eu
+APP="$HOME/win-mac-remote/dist/WinMacRemoteAgent.app"
+PLIST="$HOME/Library/LaunchAgents/com.winmacremote.agent.plist"
+TMP="$(mktemp -d "$HOME/win-mac-remote/.update.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+base64 -d | tar xzf - -C "$TMP"
+NEW="$TMP/dist/WinMacRemoteAgent.app"
+[ -d "$NEW" ] || { echo "上传包不完整"; exit 2; }
+chmod 755 "$NEW/Contents/MacOS"/* 2>/dev/null || true
+codesign --verify --deep --strict "$NEW" || { echo "新包验签失败"; exit 3; }
+mkdir -p "$HOME/win-mac-remote/dist"
+launchctl bootout "gui/$(id -u)/com.winmacremote.agent" 2>/dev/null || true
+rm -rf "$APP.previous"
+[ ! -d "$APP" ] || mv "$APP" "$APP.previous"
+mv "$NEW" "$APP"
+if ! codesign --verify --deep --strict "$APP"; then
+  echo "替换后验签失败，回滚"
+  [ ! -d "$APP.previous" ] || { rm -rf "$APP"; mv "$APP.previous" "$APP"; }
+  exit 4
+fi
+if [ -f "$PLIST" ]; then
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" || { echo "启动服务失败"; exit 5; }
+else
+  bash "$HOME/win-mac-remote/scripts/mac/start-agent.sh" >/dev/null 2>&1 \
+    || { echo "启动服务失败"; exit 5; }
+fi
+echo UPDATED
+"#;
+    let output = run(host, 22, username, password, APPLY, Some(&encoded), &mut on_line).await?;
+    if output.code != 0 || !output.stdout.contains("UPDATED") {
+        bail!("更新失败（退出码 {}）", output.code);
+    }
+    Ok("已更新 Mac 端并重启服务".to_owned())
+}
+
+/// 后台线程里执行更新，日志通过通道回传界面。
+pub fn spawn_update_app(
+    host: String,
+    username: String,
+    password: String,
+    app_dir: std::path::PathBuf,
+    lines: std::sync::mpsc::Sender<String>,
+    result: std::sync::mpsc::Sender<Result<String>>,
+) {
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = result.send(Err(anyhow!("创建运行时失败：{error}")));
+                return;
+            }
+        };
+        let outcome = runtime.block_on(update_app(&host, &username, &password, &app_dir, |line| {
+            let _ = lines.send(line.to_owned());
+        }));
+        let _ = result.send(outcome);
+    });
+}
+
 /// 诊断用：只读地收集目标机的关键状态，不修改任何东西。
 pub async fn diagnose(
     address: &str,
