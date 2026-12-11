@@ -51,7 +51,7 @@ docs/plans/     设计与决策文档
 bash scripts/build.sh all        # clippy + 测试 + 客户端 + 静态单文件版（Windows）
 bash scripts/build.sh client     # 只编客户端（依赖 VC++ 运行库）
 bash scripts/build.sh static     # 单文件客户端（分发用，无运行库依赖）
-bash scripts/build.sh package    # 收集 exe + Mac 安装包到 dist-share/，并打 zip
+bash scripts/build.sh package    # 收集并打 zip；exe 比源码旧时会先自动重建
 bash scripts/build.sh mac        # 仅 macOS：构建并签名 Mac 端 App
 bash scripts/build.sh test       # 全量测试
 bash scripts/build.sh clippy     # clippy -D warnings
@@ -216,8 +216,10 @@ win-client.exe --addr 192.168.1.10 --username macuser --password <密码> \
 
 **更新 Mac 端（会话中）**
 
-连上以后顶栏点「更新 Mac 端」，会用地址簿里的账号密码通过 SSH 上传客户端同目录（或 `dist/`）里的 `WinMacRemoteAgent.app`，验签后替换 `~/win-mac-remote/dist/` 下的旧包并重启服务。
+连上以后顶栏点「更新 Mac 端」，会用地址簿里的账号密码通过 SSH 上传本机找到的 `WinMacRemoteAgent.app`，验签后替换 `~/win-mac-remote/dist/` 下的旧包并重启服务。
 
+- 安装包默认按 exe 位置自动查找（exe 同目录 / 同目录 `dist/` / 向上最多 4 层的 `dist/`）；也可以在对话框里点「选择安装包…」指定任意位置，选择会记住（写在地址簿的 `agent_app` 字段），点「恢复自动查找」清除。
+- 选择时会校验目录里必须有 `Contents/MacOS/remote-agent` 和 `remote-agent-helper`。
 - 不改认证配置、不改 LaunchAgent 的启动参数（端口、分辨率、虚拟屏设置都沿用）。
 - 旧包保留为 `WinMacRemoteAgent.app.previous`，替换后验签失败会自动回滚。
 - 需要地址簿里保存了该 Mac 的用户名和密码；没有时会提示，不会执行。

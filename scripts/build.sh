@@ -65,7 +65,16 @@ cmd_mac() {
 # 收集可分发文件：单文件 exe + Mac 安装包 + 简短说明。
 cmd_package() {
   local out="$ROOT/dist-share"
-  [[ -f "$STATIC_DIR/release/win-client.exe" ]] || cmd_static
+  local exe="$STATIC_DIR/release/win-client.exe"
+  if [[ ! -f "$exe" ]]; then
+    cmd_static
+  elif [[ -n "$(find "$ROOT/crates" "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" \
+      -type f -newer "$exe" -print -quit 2>/dev/null)" ]]; then
+    echo "==> 源码比现有 exe 新，先重新构建静态版"
+    cmd_static
+  else
+    echo "==> 复用现有静态版 exe（没有更新的源码）"
+  fi
   rm -rf "$out"
   mkdir -p "$out"
   cp "$STATIC_DIR/release/win-client.exe" "$out/"
