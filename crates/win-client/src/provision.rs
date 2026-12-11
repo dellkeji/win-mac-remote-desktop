@@ -382,6 +382,56 @@ pub fn spawn_diagnose(
     });
 }
 
+/// 通过 SSH 重启 Mac 端 LaunchAgent。
+///
+/// 录屏授权在进程启动时被 macOS 缓存：用户在系统设置里授权后，
+/// 不重启服务就一直读不到新授权，所以检测到缺权限时自动调用这里。
+pub fn spawn_restart_agent(
+    address: String,
+    username: String,
+    password: String,
+    result: std::sync::mpsc::Sender<Result<String>>,
+) {
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = result.send(Err(anyhow!("创建运行时失败：{error}")));
+                return;
+            }
+        };
+        const RESTART: &str = "launchctl kickstart -k gui/$(id -u)/com.winmacremote.agent \
+&& echo RESTARTED";
+        let host = ssh_host(&address).to_owned();
+        let outcome = runtime.block_on(async {
+            let output = run(&host, 22, &username, &password, RESTART, None, |_| {}).await?;
+            if output.code != 0 || !output.stdout.contains("RESTARTED") {
+                let tail: String = output
+                    .stderr
+                    .lines()
+                    .chain(output.stdout.lines())
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join("；");
+                bail!(
+                    "重启 Mac 端服务失败（退出码 {}）{}",
+                    output.code,
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("：{tail}")
+                    }
+                );
+            }
+            Ok::<String, anyhow::Error>("已重启 Mac 端服务".to_owned())
+        });
+        let _ = result.send(outcome);
+    });
+}
+
 fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);

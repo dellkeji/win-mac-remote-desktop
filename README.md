@@ -204,6 +204,16 @@ win-client.exe --addr 192.168.1.10 --username macuser --password <密码> \
 - 画面里是本地普通箭头，**不随 Mac 上的光标形状变化**（文本框里不会变成 I 形）。
 - 地址簿保存在 `%USERPROFILE%\.config\win-mac-remote\hosts.json`，与客户端身份文件同目录。**勾选"记住密码"时密码是明文存放的**，不要把该文件放到共享目录。
 
+**权限变动后自动重启服务**
+
+macOS 把录屏授权缓存在进程内：在系统设置里授权后，不重启 agent 就一直读不到新授权（表现为 `MISSING SCREEN CAPTURE PERMISSION`，画面黑）。客户端连上后如果发现这个状态，会用地址簿里保存的账号密码通过 SSH 自动执行：
+
+```bash
+launchctl kickstart -k gui/$(id -u)/com.winmacremote.agent
+```
+
+重启后连接会自动恢复，顶栏会短暂显示“（正在重启 Mac 服务…）”。为避免反复踢掉会话，同一轮最多重试 3 次、间隔 90 秒，状态恢复为“正常”后计数清零。地址簿里没有密码时不会自动尝试，只在日志里提示一次——这时需要手动重启，或先勾选“记住密码”。
+
 ### 3. 故障处理
 
 | 现象 | 原因与处理 |

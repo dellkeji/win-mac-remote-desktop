@@ -348,6 +348,15 @@ struct App {
     provision: Option<Provision>,
     /// 文件浏览器（None = 未打开）。
     file_browser: Option<FileBrowser>,
+    /// 收到「缺少录屏权限」后，等待界面线程尝试自动重启 Mac 服务。
+    restart_due: bool,
+    /// 自动重启任务的回执；None = 没有在重启。
+    restart_rx: Option<mpsc::Receiver<Result<String>>>,
+    /// 本次连接已自动重启的次数，成功后清零。
+    restart_tries: u32,
+    restart_last: Option<Instant>,
+    /// 「地址簿里没有密码」只提示一次。
+    restart_warned: bool,
 }
 
 impl App {
@@ -392,6 +401,11 @@ impl App {
             show_fingerprint: false,
             provision: None,
             file_browser: None,
+            restart_due: false,
+            restart_rx: None,
+            restart_tries: 0,
+            restart_last: None,
+            restart_warned: false,
         };
         // --audio-dump：开启录制。没有输出设备时 AudioSink 不存在，收不到音频。
         if app.audio_dump.is_some() {
@@ -671,12 +685,77 @@ impl App {
         }
         self.session = None;
         self.file_browser = None;
+        self.restart_due = false;
+        self.restart_rx = None;
+        self.restart_tries = 0;
+        self.restart_last = None;
+        self.restart_warned = false;
         // worker 在这里 Drop：发 Goodbye、释放远端按键、有界等待退出。
         self.net = None;
     }
 
-    fn poll_network(&mut self, ctx: &egui::Context) {
-        if let Some(sink) = &self.audio_sink {
+    /// 检测到缺少录屏权限时，用地址簿里的账号密码通过 SSH 重启 Mac 端服务。
+    ///
+    /// 录屏授权按进程缓存，改完系统设置必须重启服务才生效。限制：
+    /// 同一轮问题最多重试 3 次、间隔 90 秒，避免反复踢掉会话；
+    /// 状态恢复为「正常」后计数清零。
+    fn auto_restart_agent(&mut self) {
+        if !std::mem::take(&mut self.restart_due) {
+            return;
+        }
+        if !restart_allowed(
+            self.restart_tries,
+            self.restart_last,
+            self.restart_rx.is_some(),
+            Instant::now(),
+        ) {
+            return;
+        }
+        let Some(net) = self.net.as_ref() else {
+            return;
+        };
+        let addr = net.host_addr.clone();
+        let Some(host) = self.book.hosts.iter().find(|host| host.addr == addr) else {
+            return;
+        };
+        let username = host.username.clone();
+        let password = host.password.clone().unwrap_or_default();
+        if username.is_empty() || password.is_empty() {
+            if !self.restart_warned {
+                self.restart_warned = true;
+                log_line("缺少录屏权限：地址簿里没有密码，无法自动重启 Mac 端服务");
+            }
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        provision::spawn_restart_agent(addr, username, password, tx);
+        self.restart_rx = Some(rx);
+        self.restart_tries += 1;
+        self.restart_last = Some(Instant::now());
+        if let Some(net) = self.net.as_mut() {
+            net.detail = "正在重启 Mac 端服务…".to_owned();
+        }
+        log_line("缺少录屏权限：已自动重启 Mac 端服务（授权后需要重启才生效）");
+    }
+
+    fn poll_restart_agent(&mut self) {
+        let result = match self.restart_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(result)) => result,
+            Some(Err(mpsc::TryRecvError::Empty)) => return,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.restart_rx = None;
+                return;
+            }
+            None => return,
+        };
+        self.restart_rx = None;
+        match result {
+            Ok(message) => log_line(&message),
+            Err(error) => log_line(&format!("自动重启失败：{error:#}")),
+        }
+    }
+
+    fn poll_network(&mut self, ctx: &egui::Context) {        if let Some(sink) = &self.audio_sink {
             let (chunks, peak) = sink.take_stats();
             self.audio_chunks = chunks;
             self.audio_peak = peak;
@@ -704,6 +783,18 @@ impl App {
                             release_all(session, Some(net));
                         }
                         net.status = Some(status);
+                        match status {
+                            StatusReport::Ok => {
+                                self.restart_tries = 0;
+                                self.restart_warned = false;
+                            }
+                            StatusReport::MissingScreenCapturePermission => {
+                                // 录屏授权按进程缓存，改完系统设置必须重启 Mac 服务。
+                                // 这里只打标记：此刻 net 还借着 self，交给 update 里处理。
+                                self.restart_due = true;
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 NetEvent::Disconnected(reason) => {
@@ -1263,6 +1354,7 @@ impl App {
         let status = net.status;
         let detail = net.detail.clone();
         let addr = net.host_addr.clone();
+        let restarting = self.restart_rx.is_some();
         let mut reinit = false;
         let mut diagnose = false;
 
@@ -1286,6 +1378,13 @@ impl App {
                     egui::Color32::from_rgb(200, 140, 60)
                 };
                 ui.colored_label(color, text);
+                if restarting {
+                    ui.label(
+                        egui::RichText::new("（正在重启 Mac 服务…）")
+                            .size(12.0)
+                            .color(TEXT_WEAK),
+                    );
+                }
                 if let Some(session) = self.session.as_ref() {
                     ui.separator();
                     ui.label(
@@ -2098,6 +2197,17 @@ impl App {
     }
 }
 
+/// 自动重启 Mac 服务的冷却与重试上限：避免权限始终未授时反复踢掉会话。
+const RESTART_COOLDOWN: Duration = Duration::from_secs(90);
+const RESTART_MAX_TRIES: u32 = 3;
+
+/// 是否允许再自动重启一次 Mac 端服务。
+fn restart_allowed(tries: u32, last: Option<Instant>, busy: bool, now: Instant) -> bool {
+    !busy
+        && tries < RESTART_MAX_TRIES
+        && last.is_none_or(|at| now.saturating_duration_since(at) >= RESTART_COOLDOWN)
+}
+
 fn send_key(net: &NetHandles, session: &mut SessionView, code: u8, extended: bool, pressed: bool) {
     net.send_input(
         &mut session.sent,
@@ -2584,6 +2694,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_provision();
         self.poll_network(ctx);
+        self.poll_restart_agent();
+        self.auto_restart_agent();
         // Ctrl+F：聚焦设备搜索框（会话中不抢占远程键盘）。
         if self.net.is_none() && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
             self.focus_search = true;
@@ -3099,4 +3211,27 @@ fn main() -> Result<()> {
         }),
     )
     .map_err(|error| anyhow!("启动界面失败：{error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_is_rate_limited_and_bounded() {
+        let now = Instant::now();
+        // 首次允许
+        assert!(restart_allowed(0, None, false, now));
+        // 正在重启时不叠加
+        assert!(!restart_allowed(0, None, true, now));
+        // 冷却期内不允许
+        let recent = now - Duration::from_secs(10);
+        assert!(!restart_allowed(1, Some(recent), false, now));
+        // 冷却结束后允许
+        let older = now - Duration::from_secs(91);
+        assert!(restart_allowed(1, Some(older), false, now));
+        // 达到上限后不再尝试
+        assert!(!restart_allowed(3, Some(older), false, now));
+        assert!(!restart_allowed(3, None, false, now));
+    }
 }

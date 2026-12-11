@@ -1,4 +1,5 @@
 /target
+/target-static
 **/*.rs.bk
 Cargo.lock.orig
 .DS_Store

@@ -430,6 +430,9 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                     io.state.status.store(status.to_wire(), Ordering::Release);
                     io.state.generation.store(generation, Ordering::Release);
                     let _ = io.events.send(NetEvent::Connected { generation });
+                    // 把 Welcome 里带的状态立即同步一次：客户端据此判断权限，
+                    // 不能默认显示「正常」。
+                    let _ = io.events.send(NetEvent::Status { generation, status });
                     let connected_at = Instant::now();
                     let mut sent = SentInputs::default();
                     let control_read = read_control(receiver);
