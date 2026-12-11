@@ -10,6 +10,7 @@
 #   bash scripts/build.sh mac        # 仅 macOS：在本机构建并签名 Mac 端 App
 #   bash scripts/build.sh mac-remote <user@主机>   # 从 Windows 远程同步源码、构建、取回 App
 #   bash scripts/build.sh fetch-app <user@主机>    # 只取回 Mac 上已构建好的 App
+#   bash scripts/build.sh deploy-app <user@主机>   # 把本机 dist/ 的包推到目标 Mac 并重启
 #   bash scripts/build.sh package    # 收集 exe + Mac App 到 dist-share/，并尽量打 zip
 set -euo pipefail
 
@@ -101,6 +102,29 @@ cmd_mac_remote() {
   command -v ssh >/dev/null 2>&1 || fail "没有 ssh"
   command -v tar >/dev/null 2>&1 || fail "没有 tar"
 
+  echo "==> 检查 $target 的构建环境"
+  local missing
+  missing="$(ssh -o BatchMode=yes "$target" \
+    'export PATH="$HOME/.cargo/bin:$PATH"
+     m=""
+     command -v cargo >/dev/null 2>&1 || m="$m cargo"
+     command -v swiftc >/dev/null 2>&1 || m="$m swiftc"
+     command -v codesign >/dev/null 2>&1 || m="$m codesign"
+     printf "%s" "$m"')" \
+    || fail "无法通过 SSH 连接 $target（确认已配置免密登录）"
+  if [[ -n "$missing" ]]; then
+    printf '目标 Mac 缺少构建工具：%s\n' "$missing" >&2
+    cat >&2 <<'TIP'
+这台机器只能接收已构建好的包，不能在它上面编译。可选：
+  1) 用一台装了 Rust + Xcode 的 Mac 当构建机（例如 192.168.1.10）；
+  2) 在构建机上构建：bash scripts/build.sh mac-remote <构建机>;
+  3) 把成品推到这台机器：bash scripts/build.sh deploy-app <这台机器>;
+  4) 或在该机安装工具链：curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+     以及 xcode-select --install（装完重跑本命令）。
+TIP
+    exit 1
+  fi
+
   echo "==> 同步源码到 $target"
   tar -czf - --exclude=target --exclude=target-static --exclude=dist --exclude=.git \
       Cargo.toml Cargo.lock crates scripts spikes README.md \
@@ -125,6 +149,57 @@ cmd_mac_remote() {
 
   cmd_fetch_app "$target"
   echo "接下去可运行：bash scripts/build.sh package"
+}
+
+# 把本机 dist/ 里的签名包推到目标 Mac（目标机不需要任何工具链）。
+cmd_deploy_app() {
+  local target="${1:-}"
+  [[ -n "$target" ]] || fail "用法：bash scripts/build.sh deploy-app <user@主机>"
+  local app="$ROOT/dist/WinMacRemoteAgent.app"
+  check_bundle "$app"
+  command -v scp >/dev/null 2>&1 || fail "没有 scp"
+
+  # 放在仓库内：Windows 的 TMPDIR 可能带盘符（D:），tar/scp 会把它当远程主机。
+  local tmpdir="$ROOT/.build-tmp"
+  mkdir -p "$tmpdir"
+  local archive="$tmpdir/wmr-app.tgz"
+  echo "==> 打包 $app"
+  if ! tar -czf "$archive" -C "$ROOT/dist" WinMacRemoteAgent.app; then
+    rm -rf "$tmpdir"
+    fail "打包 App 失败"
+  fi
+  if ! scp -q "$archive" "$target:/tmp/wmr-app.tgz"; then
+    rm -rf "$tmpdir"
+    fail "上传失败（确认免密 SSH 可用）"
+  fi
+  rm -rf "$tmpdir"
+
+  echo "==> 在 $target 上替换并重启服务"
+  ssh -o BatchMode=yes "$target" 'bash -s' <<'DEPLOY' || fail "目标机替换失败"
+set -eu
+APP="$HOME/win-mac-remote/dist/WinMacRemoteAgent.app"
+PLIST="$HOME/Library/LaunchAgents/com.winmacremote.agent.plist"
+TMP="$(mktemp -d "$HOME/win-mac-remote/.deploy.XXXXXX")"
+trap 'rm -rf "$TMP" /tmp/wmr-app.tgz' EXIT
+tar xzf /tmp/wmr-app.tgz -C "$TMP"
+NEW="$TMP/WinMacRemoteAgent.app"
+[ -d "$NEW" ] || { echo "上传包不完整"; exit 2; }
+chmod 755 "$NEW/Contents/MacOS"/* 2>/dev/null || true
+codesign --verify --deep --strict "$NEW" || { echo "新包验签失败"; exit 3; }
+mkdir -p "$HOME/win-mac-remote/dist"
+launchctl bootout "gui/$(id -u)/com.winmacremote.agent" 2>/dev/null || true
+rm -rf "$APP.previous"
+[ ! -d "$APP" ] || mv "$APP" "$APP.previous"
+mv "$NEW" "$APP"
+codesign --verify --deep --strict "$APP" || { echo "替换后验签失败"; exit 4; }
+if [ -f "$PLIST" ]; then
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" || { echo "启动失败"; exit 5; }
+else
+  bash "$HOME/win-mac-remote/scripts/mac/start-agent.sh" >/dev/null 2>&1 || { echo "启动失败"; exit 5; }
+fi
+echo DEPLOYED
+DEPLOY
+  echo "完成：$target 已换成 dist/ 里的版本"
 }
 
 # 收集可分发文件：单文件 exe + Mac 安装包 + 简短说明。
@@ -207,6 +282,7 @@ case "$command" in
   mac) cmd_mac ;;
   mac-remote) cmd_mac_remote "${2:-}" ;;
   fetch-app) cmd_fetch_app "${2:-}" ;;
+  deploy-app) cmd_deploy_app "${2:-}" ;;
   package) cmd_package ;;
   help | -h | --help) usage ;;
   *) usage; fail "未知命令：$command" ;;

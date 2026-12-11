@@ -70,6 +70,19 @@ Windows 上在 Git Bash 里运行；macOS 上直接运行同一个脚本，`all`
   `WMR_MAC_PASSWORD` 代替交互输入。
 - 如果 Mac 上已经构建好、只想取回：`bash scripts/build.sh fetch-app user@host`。
 
+**只有部分 Mac 装了工具链**：`mac-remote` 会先检查目标机的 `cargo`/`swiftc`/`codesign`，
+缺了会直接说明并停止（不会尝试在线安装）。正确做法是固定一台“构建机”（装了 Rust + Xcode，
+例如 `192.168.1.10`）：
+
+```bash
+bash scripts/build.sh mac-remote macuser@192.168.1.10   # 构建并取回 dist/
+bash scripts/build.sh package                         # 刷新 dist-share.zip
+bash scripts/build.sh deploy-app macuser@192.168.1.11   # 把成品推到没有工具链的机器
+```
+
+`deploy-app` 不需要目标机有任何工具链：上传、验签、替换、按现有 plist 重启服务，
+认证配置与启动参数都不变。
+
 拿到新包后再执行 `bash scripts/build.sh package`，`dist-share.zip` 里就是新版本。
 
 `mac-agent` 的全部代码在 `#[cfg(target_os = "macos")]` 下，非 macOS 上编译为空 crate。
