@@ -223,6 +223,9 @@ cmd_package() {
   else
     echo "警告：dist/WinMacRemoteAgent.app 不存在；对方将无法初始化/更新 Mac 端" >&2
   fi
+  if [[ -f "$ROOT/docs/使用手册.md" ]]; then
+    cp "$ROOT/docs/使用手册.md" "$out/使用手册.md"
+  fi
   cat > "$out/使用说明.txt" <<'TXT'
 Win → Mac 远程桌面 使用说明
 
