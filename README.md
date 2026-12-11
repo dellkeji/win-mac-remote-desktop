@@ -60,6 +60,18 @@ bash scripts/build.sh clippy     # clippy -D warnings
 Windows 上在 Git Bash 里运行；macOS 上直接运行同一个脚本，`all` 会构建 Mac 端。
 分发用的两个文件就是 `dist-share/` 里的 `win-client.exe` 与 `WinMacRemoteAgent.app`。
 
+**更新 Mac 端安装包**（必须在 macOS 上构建签名）：
+
+- 有 Mac 本地终端：在仓库里执行 `bash scripts/build.sh mac`。
+- 只有 Windows：先给 Mac 配好免密 SSH（`ssh-copy-id user@host`），然后
+  `bash scripts/build.sh mac-remote user@host`。它会同步源码、在 Mac 上构建签名、
+  再把 `WinMacRemoteAgent.app` 取回到本机 `dist/`。过程中会提示输入 Mac 登录密码
+  （只用于解锁登录钥匙串让 codesign 可用，不回显）。自动化场景可用环境变量
+  `WMR_MAC_PASSWORD` 代替交互输入。
+- 如果 Mac 上已经构建好、只想取回：`bash scripts/build.sh fetch-app user@host`。
+
+拿到新包后再执行 `bash scripts/build.sh package`，`dist-share.zip` 里就是新版本。
+
 `mac-agent` 的全部代码在 `#[cfg(target_os = "macos")]` 下，非 macOS 上编译为空 crate。
 
 ## 使用

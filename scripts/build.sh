@@ -7,7 +7,9 @@
 #   bash scripts/build.sh static     # 只编单文件客户端（分发用，无运行库依赖）
 #   bash scripts/build.sh test       # 全量测试
 #   bash scripts/build.sh clippy     # clippy -D warnings
-#   bash scripts/build.sh mac        # 仅 macOS：构建并签名 Mac 端 App
+#   bash scripts/build.sh mac        # 仅 macOS：在本机构建并签名 Mac 端 App
+#   bash scripts/build.sh mac-remote <user@主机>   # 从 Windows 远程同步源码、构建、取回 App
+#   bash scripts/build.sh fetch-app <user@主机>    # 只取回 Mac 上已构建好的 App
 #   bash scripts/build.sh package    # 收集 exe + Mac App 到 dist-share/，并尽量打 zip
 set -euo pipefail
 
@@ -60,6 +62,69 @@ cmd_mac() {
     || fail "Mac 端只能在 macOS 上构建（需要 Xcode 与签名证书）。可在 Mac 上运行本脚本。"
   echo "==> Mac 端（构建 + 签名）"
   bash "$ROOT/scripts/mac/build-agent.sh"
+}
+
+check_bundle() {
+  local app="$1"
+  [[ -f "$app/Contents/MacOS/remote-agent" && -f "$app/Contents/MacOS/remote-agent-helper" ]] \
+    || fail "取回的 App 不完整：$app"
+}
+
+# 只从 Mac 取回已构建签名的 App，替换本机 dist/ 下的旧包。
+cmd_fetch_app() {
+  local target="${1:-}"
+  [[ -n "$target" ]] || fail "用法：bash scripts/build.sh fetch-app <user@主机>"
+  command -v ssh >/dev/null 2>&1 || fail "没有 ssh"
+  echo "==> 从 $target 取回 WinMacRemoteAgent.app"
+  mkdir -p "$ROOT/dist"
+  local tmp="$ROOT/dist/.fetch.$$"
+  rm -rf "$tmp"
+  mkdir -p "$tmp"
+  # 先解到临时目录，成功后再替换，失败不会弄丢本机现有的包。
+  if ! ssh -o BatchMode=yes "$target" \
+      'tar czf - -C "$HOME/win-mac-remote/dist" WinMacRemoteAgent.app' \
+      | tar xzf - -C "$tmp"; then
+    rm -rf "$tmp"
+    fail "取回失败：确认已配置免密 SSH（ssh-copy-id $target），且 Mac 上已构建过"
+  fi
+  check_bundle "$tmp/WinMacRemoteAgent.app"
+  rm -rf "$ROOT/dist/WinMacRemoteAgent.app"
+  mv "$tmp/WinMacRemoteAgent.app" "$ROOT/dist/"
+  rmdir "$tmp" 2>/dev/null || true
+  echo "完成：dist/WinMacRemoteAgent.app"
+}
+
+# 远程构建：同步源码 → 解锁钥匙串并签名 → 取回。需要免密 SSH。
+cmd_mac_remote() {
+  local target="${1:-}"
+  [[ -n "$target" ]] || fail "用法：bash scripts/build.sh mac-remote <user@主机>"
+  command -v ssh >/dev/null 2>&1 || fail "没有 ssh"
+  command -v tar >/dev/null 2>&1 || fail "没有 tar"
+
+  echo "==> 同步源码到 $target"
+  tar -czf - --exclude=target --exclude=target-static --exclude=dist --exclude=.git \
+      Cargo.toml Cargo.lock crates scripts spikes README.md \
+    | ssh -o BatchMode=yes "$target" \
+      'mkdir -p "$HOME/win-mac-remote" && tar xzf - -C "$HOME/win-mac-remote"' \
+    || fail "源码同步失败：确认已配置免密 SSH（ssh-copy-id $target）"
+
+  local password="${WMR_MAC_PASSWORD:-}"
+  if [[ -z "$password" ]]; then
+    printf 'Mac 登录密码（仅用于解锁钥匙串，不回显）: ' >&2
+    read -rs password || true
+    echo >&2
+  fi
+
+  echo "==> 在 $target 上构建并签名"
+  printf '%s\n' "$password" | ssh -o BatchMode=yes "$target" '
+    read -r PW
+    [ -z "$PW" ] || security unlock-keychain -p "$PW" "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1 || true
+    export PATH="$HOME/.cargo/bin:$PATH"
+    cd "$HOME/win-mac-remote" && bash scripts/mac/build-agent.sh
+  ' || fail "Mac 端构建失败（钥匙串未解锁或缺少 Xcode/证书）"
+
+  cmd_fetch_app "$target"
+  echo "接下去可运行：bash scripts/build.sh package"
 }
 
 # 收集可分发文件：单文件 exe + Mac 安装包 + 简短说明。
@@ -140,6 +205,8 @@ case "$command" in
   test) cmd_test ;;
   clippy) cmd_clippy ;;
   mac) cmd_mac ;;
+  mac-remote) cmd_mac_remote "${2:-}" ;;
+  fetch-app) cmd_fetch_app "${2:-}" ;;
   package) cmd_package ;;
   help | -h | --help) usage ;;
   *) usage; fail "未知命令：$command" ;;
