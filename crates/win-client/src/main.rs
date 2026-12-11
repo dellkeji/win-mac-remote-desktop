@@ -3363,11 +3363,16 @@ fn main() -> Result<()> {
         }
     }
     let snapshot = cli.snapshot.is_some();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([900.0, 600.0])
+        .with_title("WinMacRemote");
+    // 窗口/任务栏图标与 exe 图标一致；PNG 解析失败时退回系统默认图标。
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/app.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([900.0, 600.0])
-            .with_title("WinMacRemote"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
