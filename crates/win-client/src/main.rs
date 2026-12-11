@@ -1562,44 +1562,58 @@ impl App {
         };
         let mut close_panel = false;
 
-        // ── 顶栏：路径 + 上一级 ──────────────────────────────────────────────
-        ui.add_space(6.0);
+        // ── 顶栏 ────────────────────────────────────────────────────────────
+        let current_path = browser.path.clone();
+        let is_root = current_path == "/";
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Mac 文件").strong());
+            ui.label(egui::RichText::new("Mac 文件").size(15.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(secondary_button("×  关闭")).clicked() {
+                let close = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("×")
+                                .size(16.0)
+                                .color(TEXT_WEAK),
+                        )
+                        .frame(false)
+                        .min_size(egui::vec2(26.0, 26.0)),
+                    )
+                    .on_hover_text("关闭文件面板");
+                if close.clicked() {
                     close_panel = true;
                 }
             });
         });
-        ui.separator();
+        ui.add_space(4.0);
 
-        // 路径栏
-        let current_path = browser.path.clone();
-        let is_root = current_path == "/";
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("📂").size(13.0));
-            let path_display = if current_path == "/" {
-                "~ (home)".to_owned()
-            } else {
-                format!("~{current_path}")
-            };
-            ui.label(
-                egui::RichText::new(&path_display)
-                    .monospace()
-                    .size(12.5)
-                    .color(TEXT_MAIN),
-            );
-        });
-        ui.add_space(2.0);
+        // 路径：浅底圆角，等宽字体
+        egui::Frame::NONE
+            .fill(egui::Color32::from_rgb(240, 242, 246))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let path_display = if current_path == "/" {
+                    "~  (home 根目录)".to_owned()
+                } else {
+                    format!("~{current_path}")
+                };
+                ui.label(
+                    egui::RichText::new(path_display)
+                        .monospace()
+                        .size(12.5)
+                        .color(TEXT_MAIN),
+                );
+            });
+        ui.add_space(6.0);
 
-        // 操作按钮行
+        // 工具行：上一级 / 刷新 / 条目数
         ui.horizontal(|ui| {
             let loading = browser.loading.is_some();
-            if !is_root
-                && ui
-                    .add_enabled(!loading, secondary_button("↑ 上一级"))
-                    .clicked()
+            if ui
+                .add_enabled(!is_root && !loading, secondary_button("↑ 上一级"))
+                .clicked()
             {
                 let parent = FileBrowser::parent_of(&current_path);
                 let id = browser.alloc_id();
@@ -1623,22 +1637,25 @@ impl App {
                     });
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let summary = if loading {
+                    "读取中…".to_owned()
+                } else {
+                    format!("{} 项", browser.entries.len())
+                };
+                ui.label(egui::RichText::new(summary).size(11.5).color(TEXT_WEAK));
+            });
         });
-        ui.add_space(4.0);
+        ui.add_space(2.0);
 
         // 错误提示
         if let Some(err) = &browser.error.clone() {
-            ui.colored_label(egui::Color32::from_rgb(220, 90, 70), err);
-            ui.add_space(4.0);
+            ui.add_space(2.0);
+            ui.colored_label(egui::Color32::from_rgb(198, 62, 62), err);
         }
-
-        // 加载提示
-        if browser.loading.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(egui::RichText::new("读取中…").color(TEXT_WEAK));
-            });
-        }
+        ui.add_space(2.0);
+        ui.separator();
+        ui.add_space(2.0);
 
         // ── 文件列表 ──────────────────────────────────────────────────────────
         let entries = browser.entries.clone();
@@ -1647,63 +1664,31 @@ impl App {
 
         egui::ScrollArea::vertical()
             .id_salt("file_list")
-            .max_height((ui.available_height() - 160.0).max(120.0))
+            .auto_shrink([false, false])
+            .max_height((ui.available_height() - 150.0).max(120.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 1.0;
                 for (i, entry) in entries.iter().enumerate() {
                     let selected = browser.selected == Some(i);
-                    let icon = if entry.is_dir { "📁" } else { "📄" };
-                    let size_str = if entry.is_dir {
-                        String::new()
-                    } else {
-                        FileBrowser::human_size(entry.size)
-                    };
-                    let row_text = egui::RichText::new(format!("{icon}  {}", entry.name))
-                        .size(13.5)
-                        .color(if selected { egui::Color32::WHITE } else { TEXT_MAIN });
-                    let row = egui::SelectableLabel::new(selected, row_text);
-                    // 整行可点：名字再长也不会只剩文字宽度能选中。
-                    let resp = ui.add_sized(
-                        egui::vec2(ui.available_width(), 22.0),
-                        row,
-                    );
-
-                    // 右侧大小
-                    if !size_str.is_empty() {
-                        let rect = resp.rect;
-                        ui.painter().text(
-                            egui::pos2(rect.right() - 6.0, rect.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            &size_str,
-                            egui::FontId::proportional(11.5),
-                            TEXT_WEAK,
-                        );
-                    }
-
+                    let resp = file_row(ui, &entry.name, entry.is_dir, entry.size, selected);
                     if resp.clicked() {
-                        if entry.is_dir {
-                            nav_into = Some(FileBrowser::join(&current_path, &entry.name));
-                        } else {
-                            if browser.selected == Some(i) {
-                                // 再次点击文件 → 触发下载
-                                download_path = Some(FileBrowser::join(&current_path, &entry.name));
-                                browser.selected = None;
-                            } else {
-                                browser.selected = Some(i);
-                            }
-                        }
+                        browser.selected = Some(i);
                     }
                     if resp.double_clicked() {
                         if entry.is_dir {
                             nav_into = Some(FileBrowser::join(&current_path, &entry.name));
                         } else {
                             download_path = Some(FileBrowser::join(&current_path, &entry.name));
-                            browser.selected = None;
                         }
+                        browser.selected = None;
                     }
                 }
                 if entries.is_empty() && browser.loading.is_none() && browser.error.is_none() {
-                    ui.label(egui::RichText::new("（空目录）").size(12.5).color(TEXT_WEAK));
+                    ui.add_space(12.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("（空目录）").size(12.5).color(TEXT_WEAK));
+                    });
                 }
             });
 
@@ -2167,6 +2152,122 @@ fn release_all(session: &mut SessionView, net: Option<&NetHandles>) {
         }
     }
     session.last_mouse = None;
+}
+
+/// 文件列表的一行：左对齐的图标 + 名称，右侧大小，整行可点。
+fn file_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    is_dir: bool,
+    size: u64,
+    selected: bool,
+) -> egui::Response {
+    let width = (ui.available_width() - 2.0).max(40.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(
+            rect.shrink2(egui::vec2(0.0, 1.0)),
+            egui::CornerRadius::same(6),
+            ACCENT,
+        );
+    } else if response.hovered() {
+        painter.rect_filled(
+            rect.shrink2(egui::vec2(0.0, 1.0)),
+            egui::CornerRadius::same(6),
+            egui::Color32::from_rgb(234, 238, 246),
+        );
+    }
+
+    let text_color = if selected {
+        egui::Color32::WHITE
+    } else {
+        TEXT_MAIN
+    };
+
+    // 图标：目录是实心小文件夹，文件是描边小纸片；不依赖 emoji 字体。
+    let icon_center = egui::pos2(rect.left() + 17.0, rect.center().y);
+    if is_dir {
+        let color = if selected {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::from_rgb(226, 168, 62)
+        };
+        let body = egui::Rect::from_center_size(
+            icon_center + egui::vec2(0.0, 1.5),
+            egui::vec2(14.0, 10.0),
+        );
+        painter.rect_filled(body, egui::CornerRadius::same(2), color);
+        let tab = egui::Rect::from_min_size(
+            egui::pos2(body.left(), body.top() - 3.0),
+            egui::vec2(6.0, 4.0),
+        );
+        painter.rect_filled(tab, egui::CornerRadius::same(1), color);
+    } else {
+        let color = if selected { egui::Color32::WHITE } else { TEXT_WEAK };
+        let sheet = egui::Rect::from_center_size(icon_center, egui::vec2(10.0, 13.0));
+        painter.rect_stroke(
+            sheet,
+            egui::CornerRadius::same(2),
+            egui::Stroke::new(1.2_f32, color),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    // 右侧大小
+    let size_text = if is_dir {
+        String::new()
+    } else {
+        FileBrowser::human_size(size)
+    };
+    let size_galley = painter.layout_no_wrap(
+        size_text.clone(),
+        egui::FontId::proportional(11.5),
+        TEXT_WEAK,
+    );
+    let size_width = if size_text.is_empty() {
+        0.0
+    } else {
+        size_galley.size().x + 10.0
+    };
+
+    // 名称：超出可用宽度就截断加省略号
+    let name_left = rect.left() + 31.0;
+    let available = (rect.right() - size_width - 6.0 - name_left).max(48.0);
+    let font = egui::FontId::proportional(13.5);
+    let mut galley = painter.layout_no_wrap(name.to_owned(), font.clone(), text_color);
+    if galley.size().x > available {
+        let chars: Vec<char> = name.chars().collect();
+        let mut take = chars.len();
+        while take > 1 {
+            take -= 1;
+            let candidate: String = chars[..take].iter().collect::<String>() + "…";
+            galley = painter.layout_no_wrap(candidate, font.clone(), text_color);
+            if galley.size().x <= available {
+                break;
+            }
+        }
+    }
+    let clip = painter.with_clip_rect(rect);
+    clip.galley(
+        egui::pos2(name_left, rect.center().y - galley.size().y / 2.0),
+        galley,
+        text_color,
+    );
+    if !size_text.is_empty() {
+        clip.galley(
+            egui::pos2(
+                rect.right() - 8.0 - size_galley.size().x,
+                rect.center().y - size_galley.size().y / 2.0,
+            ),
+            size_galley,
+            TEXT_WEAK,
+        );
+    }
+    response
 }
 
 /// 设备列表条目：头像圆点 + 名称/地址 + 状态点，选中时强调色描边。
