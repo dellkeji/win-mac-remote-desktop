@@ -1543,19 +1543,24 @@ impl App {
     /// 路径以 `/` 开头，表示 Mac home 下的相对位置（`/` = home 根，`/Documents` = ~/Documents）。
     fn file_browser_window(&mut self, ctx: &egui::Context) {
         let open = self.file_browser.is_some();
+        let mut close = false;
         egui::SidePanel::right("file_browser")
             .resizable(true)
             .min_width(300.0)
             .default_width(360.0)
             .show_animated(ctx, open, |ui| {
-                self.file_browser_ui(ui);
+                close = self.file_browser_ui(ui);
             });
+        if close {
+            self.file_browser = None;
+        }
     }
 
-    fn file_browser_ui(&mut self, ui: &mut egui::Ui) {
+    fn file_browser_ui(&mut self, ui: &mut egui::Ui) -> bool {
         let Some(browser) = self.file_browser.as_mut() else {
-            return;
+            return false;
         };
+        let mut close_panel = false;
 
         // ── 顶栏：路径 + 上一级 ──────────────────────────────────────────────
         ui.add_space(6.0);
@@ -1563,8 +1568,7 @@ impl App {
             ui.label(egui::RichText::new("Mac 文件").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(secondary_button("×  关闭")).clicked() {
-                    // 关闭由外层检测 None；这里直接清空 browser 触发外部 is_none 判断。
-                    // 实际关闭逻辑在 session_ui 的按钮里；此处提供面板内关闭快捷键。
+                    close_panel = true;
                 }
             });
         });
@@ -1643,7 +1647,7 @@ impl App {
 
         egui::ScrollArea::vertical()
             .id_salt("file_list")
-            .max_height(ui.available_height() - 160.0)
+            .max_height((ui.available_height() - 160.0).max(120.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for (i, entry) in entries.iter().enumerate() {
@@ -1703,7 +1707,7 @@ impl App {
         // 目录导航
         if let Some(path) = nav_into {
             let Some(browser) = self.file_browser.as_mut() else {
-                return;
+                return close_panel;
             };
             let id = browser.alloc_id();
             browser.loading = Some(id);
@@ -1764,7 +1768,7 @@ impl App {
 
         // ── 传输列表 ──────────────────────────────────────────────────────────
         let Some(browser) = self.file_browser.as_mut() else {
-            return;
+            return close_panel;
         };
         if !browser.transfers.is_empty() {
             ui.separator();
@@ -1863,6 +1867,7 @@ impl App {
                 browser.transfers.retain(|t| t.result.is_none());
             }
         }
+        close_panel
     }
 
     /// 用 rfd 文件选择框让用户选文件，然后上传（可多选）。

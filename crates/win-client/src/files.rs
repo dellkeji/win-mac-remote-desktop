@@ -14,6 +14,14 @@ use transport::files as fileproto;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// 目录列表与上传确认的响应上限。
 const MAX_REPLY: usize = 16 * 1024 * 1024;
+/// 建流、发请求、读响应头的上限：对端没有文件服务时会一直等，必须超时报错。
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// 传输中单次读写的最长等待，用于发现停滞（网络断开、对端不读流）。
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn timeout_error(what: &str, duration: Duration) -> anyhow::Error {
+    anyhow::anyhow!("{what}超时（{} 秒无响应）", duration.as_secs())
+}
 
 /// 在当前连接上异步执行一次文件操作。
 pub fn spawn(conn: quinn::Connection, events: mpsc::Sender<NetEvent>, op: FileOp) {
@@ -61,15 +69,16 @@ fn throttled(id: u64, events: &mpsc::Sender<NetEvent>) -> impl FnMut(u64, u64) +
 }
 
 async fn list(conn: &quinn::Connection, path: &str) -> Result<Vec<transport::Entry>> {
-    let (mut send, mut recv) = conn.open_bi().await.context("打开文件流失败")?;
-    send.write_all(&fileproto::encode_list(path))
-        .await
-        .context("发送列目录请求失败")?;
-    send.finish().context("结束请求失败")?;
-    let body = recv
-        .read_to_end(MAX_REPLY)
-        .await
-        .context("读目录响应失败")?;
+    let body = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let (mut send, mut recv) = conn.open_bi().await.context("打开文件流失败")?;
+        send.write_all(&fileproto::encode_list(path))
+            .await
+            .context("发送列目录请求失败")?;
+        send.finish().context("结束请求失败")?;
+        recv.read_to_end(MAX_REPLY).await.context("读目录响应失败")
+    })
+    .await
+    .map_err(|_| timeout_error("列目录", REQUEST_TIMEOUT))??;
     fileproto::parse_entries(&body)
 }
 
@@ -112,12 +121,17 @@ async fn download(
     dest: &Path,
     progress: &mut impl FnMut(u64, u64),
 ) -> Result<()> {
-    let (mut send, mut recv) = conn.open_bi().await.context("打开文件流失败")?;
-    send.write_all(&fileproto::encode_download(path))
-        .await
-        .context("发送下载请求失败")?;
-    send.finish().context("结束请求失败")?;
-    let total = read_download_head(&mut recv).await?;
+    let (mut recv, total) = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let (mut send, mut recv) = conn.open_bi().await.context("打开文件流失败")?;
+        send.write_all(&fileproto::encode_download(path))
+            .await
+            .context("发送下载请求失败")?;
+        send.finish().context("结束请求失败")?;
+        let total = read_download_head(&mut recv).await?;
+        Ok::<_, anyhow::Error>((recv, total))
+    })
+    .await
+    .map_err(|_| timeout_error("等待下载响应", REQUEST_TIMEOUT))??;
 
     let part = part_path(dest);
     match receive_body(&mut recv, &part, total, progress).await {
@@ -143,7 +157,12 @@ async fn receive_body(
     let mut buffer = vec![0u8; fileproto::CHUNK];
     let mut done = 0u64;
     progress(0, total);
-    while let Some(n) = recv.read(&mut buffer).await.context("读文件数据失败")? {
+    loop {
+        let n = tokio::time::timeout(STALL_TIMEOUT, recv.read(&mut buffer))
+            .await
+            .map_err(|_| timeout_error("下载停滞", STALL_TIMEOUT))?
+            .context("读文件数据失败")?;
+        let Some(n) = n else { break };
         file.write_all(&buffer[..n])
             .await
             .context("写本地文件失败")?;
@@ -176,10 +195,15 @@ async fn upload(
     }
     let total = metadata.len();
 
-    let (mut send, mut recv) = conn.open_bi().await.context("打开文件流失败")?;
-    send.write_all(&fileproto::encode_upload_head(&name, total))
-        .await
-        .context("发送上传请求失败")?;
+    let (mut send, mut recv) = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let (mut send, recv) = conn.open_bi().await.context("打开文件流失败")?;
+        send.write_all(&fileproto::encode_upload_head(&name, total))
+            .await
+            .context("发送上传请求失败")?;
+        Ok::<_, anyhow::Error>((send, recv))
+    })
+    .await
+    .map_err(|_| timeout_error("建立上传流", REQUEST_TIMEOUT))??;
     let mut buffer = vec![0u8; fileproto::CHUNK];
     let mut done = 0u64;
     progress(0, total);
@@ -188,8 +212,9 @@ async fn upload(
         if n == 0 {
             break;
         }
-        send.write_all(&buffer[..n])
+        tokio::time::timeout(STALL_TIMEOUT, send.write_all(&buffer[..n]))
             .await
+            .map_err(|_| timeout_error("上传停滞", STALL_TIMEOUT))?
             .context("发送文件数据失败")?;
         done += n as u64;
         progress(done, total);
@@ -198,9 +223,9 @@ async fn upload(
         bail!("上传中止：文件在读取期间发生了变化（{done}/{total} 字节）");
     }
     send.finish().context("结束上传流失败")?;
-    let reply = recv
-        .read_to_end(MAX_REPLY)
+    let reply = tokio::time::timeout(REQUEST_TIMEOUT, recv.read_to_end(MAX_REPLY))
         .await
+        .map_err(|_| timeout_error("等待上传确认", REQUEST_TIMEOUT))?
         .context("读上传确认失败")?;
     fileproto::parse_status(&reply)?;
     Ok(())
