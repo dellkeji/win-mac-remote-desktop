@@ -357,6 +357,10 @@ struct App {
     restart_last: Option<Instant>,
     /// 「地址簿里没有密码」只提示一次。
     restart_warned: bool,
+    /// 这次重启是切回窗口时补的，可以跳过 2 分钟冷却。
+    restart_force: bool,
+    /// 上一帧窗口是否聚焦，用于识别“切回来”这个动作。
+    was_focused: bool,
 }
 
 impl App {
@@ -406,6 +410,8 @@ impl App {
             restart_tries: 0,
             restart_last: None,
             restart_warned: false,
+            restart_force: false,
+            was_focused: true,
         };
         // --audio-dump：开启录制。没有输出设备时 AudioSink 不存在，收不到音频。
         if app.audio_dump.is_some() {
@@ -690,6 +696,7 @@ impl App {
         self.restart_tries = 0;
         self.restart_last = None;
         self.restart_warned = false;
+        self.restart_force = false;
         // worker 在这里 Drop：发 Goodbye、释放远端按键、有界等待退出。
         self.net = None;
     }
@@ -703,11 +710,13 @@ impl App {
         if !std::mem::take(&mut self.restart_due) {
             return;
         }
+        let forced = std::mem::take(&mut self.restart_force);
         if !restart_allowed(
             self.restart_tries,
             self.restart_last,
             self.restart_rx.is_some(),
             Instant::now(),
+            forced,
         ) {
             return;
         }
@@ -2198,14 +2207,22 @@ impl App {
 }
 
 /// 自动重启 Mac 服务的冷却与重试上限：避免权限始终未授时反复踢掉会话。
-const RESTART_COOLDOWN: Duration = Duration::from_secs(90);
-const RESTART_MAX_TRIES: u32 = 3;
+/// 6 次 × 2 分钟 ≈ 12 分钟，足够覆盖“看完提示再去系统设置授权”的时间。
+const RESTART_COOLDOWN: Duration = Duration::from_secs(120);
+const RESTART_MAX_TRIES: u32 = 6;
+/// 用户切回窗口时的补偿重启间隔（通常刚在系统设置里授权完）。
+const RESTART_FOCUS_GAP: Duration = Duration::from_secs(20);
 
 /// 是否允许再自动重启一次 Mac 端服务。
-fn restart_allowed(tries: u32, last: Option<Instant>, busy: bool, now: Instant) -> bool {
+fn restart_allowed(tries: u32, last: Option<Instant>, busy: bool, now: Instant, forced: bool) -> bool {
+    let gap = if forced {
+        RESTART_FOCUS_GAP
+    } else {
+        RESTART_COOLDOWN
+    };
     !busy
         && tries < RESTART_MAX_TRIES
-        && last.is_none_or(|at| now.saturating_duration_since(at) >= RESTART_COOLDOWN)
+        && last.is_none_or(|at| now.saturating_duration_since(at) >= gap)
 }
 
 fn send_key(net: &NetHandles, session: &mut SessionView, code: u8, extended: bool, pressed: bool) {
@@ -2695,6 +2712,19 @@ impl eframe::App for App {
         self.poll_provision();
         self.poll_network(ctx);
         self.poll_restart_agent();
+        // 用户刚切回窗口：很可能刚在系统设置里授权完，立刻补一次重启。
+        let focused = ctx.input(|i| i.focused);
+        let focus_gained = focused && !self.was_focused;
+        self.was_focused = focused;
+        if focus_gained
+            && self
+                .net
+                .as_ref()
+                .is_some_and(|net| net.status == Some(StatusReport::MissingScreenCapturePermission))
+        {
+            self.restart_due = true;
+            self.restart_force = true;
+        }
         self.auto_restart_agent();
         // Ctrl+F：聚焦设备搜索框（会话中不抢占远程键盘）。
         if self.net.is_none() && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
@@ -3221,17 +3251,21 @@ mod tests {
     fn restart_is_rate_limited_and_bounded() {
         let now = Instant::now();
         // 首次允许
-        assert!(restart_allowed(0, None, false, now));
+        assert!(restart_allowed(0, None, false, now, false));
         // 正在重启时不叠加
-        assert!(!restart_allowed(0, None, true, now));
+        assert!(!restart_allowed(0, None, true, now, false));
         // 冷却期内不允许
         let recent = now - Duration::from_secs(10);
-        assert!(!restart_allowed(1, Some(recent), false, now));
+        assert!(!restart_allowed(1, Some(recent), false, now, false));
         // 冷却结束后允许
-        let older = now - Duration::from_secs(91);
-        assert!(restart_allowed(1, Some(older), false, now));
-        // 达到上限后不再尝试
-        assert!(!restart_allowed(3, Some(older), false, now));
-        assert!(!restart_allowed(3, None, false, now));
+        let older = now - Duration::from_secs(121);
+        assert!(restart_allowed(1, Some(older), false, now, false));
+        // 切回窗口的补偿重启只要 20 秒间隔
+        let soon = now - Duration::from_secs(21);
+        assert!(restart_allowed(1, Some(soon), false, now, true));
+        assert!(!restart_allowed(1, Some(recent), false, now, true));
+        // 达到上限后不再尝试（补偿重启也不行）
+        assert!(!restart_allowed(6, Some(older), false, now, false));
+        assert!(!restart_allowed(6, None, false, now, true));
     }
 }
