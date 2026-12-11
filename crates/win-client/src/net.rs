@@ -344,7 +344,8 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
             session
                 .send_control(&Message::Hello(Hello {
                     protocol_version: PROTOCOL_VERSION,
-                    preset: keymap::ModifierPreset::default().to_wire(),
+                    // 客户端是 Windows：Ctrl 映射为 Command，复制粘贴沿用 Ctrl+C/V。
+                    preset: keymap::ModifierPreset::WindowsStyle.to_wire(),
                     supports_444: false,
                     request_width: 1920,
                     request_height: 1080,

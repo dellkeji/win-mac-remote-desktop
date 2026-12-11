@@ -323,13 +323,28 @@ private let encodeCallback: VTCompressionOutputCallback = {
 private var heldKeys = Set<UInt16>()
 private var heldButtons = Set<UInt32>()
 
+/// 当前注入中按住的修饰键 → CGEventFlags。
+///
+/// 只发按键事件、不设 flags 的话，应用收到的就是"无修饰的 C"，Cmd+C / Ctrl+C
+/// 这类快捷键不会成立。修饰键虚拟键码见 HIToolbox/Events.h 的 kVK_*。
+private func injectedModifierFlags() -> CGEventFlags {
+    var flags: CGEventFlags = []
+    if heldKeys.contains(0x37) || heldKeys.contains(0x36) { flags.insert(.maskCommand) }
+    if heldKeys.contains(0x38) || heldKeys.contains(0x3C) { flags.insert(.maskShift) }
+    if heldKeys.contains(0x3A) || heldKeys.contains(0x3D) { flags.insert(.maskAlternate) }
+    if heldKeys.contains(0x3B) || heldKeys.contains(0x3E) { flags.insert(.maskControl) }
+    return flags
+}
+
 private func postKey(code: UInt16, pressed: Bool) {
     guard pressed || heldKeys.contains(code) else { return }
     let source = CGEventSource(stateID: .hidSystemState)
     guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: pressed)
     else { return }
+    if pressed { heldKeys.insert(code) }
+    event.flags = injectedModifierFlags()
     event.post(tap: .cghidEventTap)
-    if pressed { heldKeys.insert(code) } else { heldKeys.remove(code) }
+    if !pressed { heldKeys.remove(code) }
 }
 
 /// 当前被采集显示器在全局坐标（点）里的左上角。客户端发来的坐标相对于被采集的那块屏，

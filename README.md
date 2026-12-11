@@ -172,7 +172,7 @@ win-client.exe --addr 192.168.1.10 --username macuser --password <密码> \
 
 窗口出现后**点一下窗口**让它获得焦点，键鼠才会转发。
 
-**修饰键映射**（MacNative 预设）：**Win 键 = Mac 的 Command**，Ctrl / Alt / Shift 原样对应。所以复制粘贴用 `Win+C` / `Win+V`，`Ctrl+C` 在 Mac 上仍是 Control+C。
+**修饰键映射（Windows 风格）**：**Ctrl = Mac 的 Command**，**Win 键 = Control**，Alt = Option，Shift 不变。所以复制粘贴就是 `Ctrl+C` / `Ctrl+V`，`Ctrl+A` 全选、`Ctrl+Z` 撤销等也与 Windows 一致。
 
 **快捷键**（均需先按住 Ctrl+Alt，本地处理，不会发给 Mac）
 
