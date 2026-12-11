@@ -87,6 +87,15 @@ pub fn scan_code_for(key: egui::Key) -> Option<ScanCode> {
         Key::Comma => plain(0x33),
         Key::Period => plain(0x34),
         Key::Slash => plain(0x35),
+        // egui 用“逻辑键”优先：Shift+; 等组合会给出 Colon / Plus 这类单独变体。
+        // 这里映射回物理键；Shift 由 ModifierTracker 负责按下。
+        Key::Colon => plain(0x27),
+        Key::Plus => plain(0x0D),
+        Key::Questionmark => plain(0x35),
+        Key::Pipe => plain(0x2B),
+        Key::Exclamationmark => plain(0x02),
+        Key::OpenCurlyBracket => plain(0x1A),
+        Key::CloseCurlyBracket => plain(0x1B),
         Key::Space => plain(0x39),
         Key::Enter => plain(0x1C),
         Key::Escape => plain(0x01),
@@ -238,6 +247,19 @@ mod tests {
         );
         assert_eq!(tracker.release_all().len(), 1);
         assert!(tracker.release_all().is_empty());
+    }
+
+    #[test]
+    fn shifted_symbols_map_to_physical_keys() {
+        // egui 对 Shift+; 给出 Colon 等逻辑键，必须仍能映射到物理键。
+        let code = |key: egui::Key| scan_code_for(key).map(|scan| scan.code);
+        assert_eq!(code(egui::Key::Colon), Some(0x27));
+        assert_eq!(code(egui::Key::Plus), Some(0x0D));
+        assert_eq!(code(egui::Key::Questionmark), Some(0x35));
+        assert_eq!(code(egui::Key::Pipe), Some(0x2B));
+        assert_eq!(code(egui::Key::Exclamationmark), Some(0x02));
+        assert_eq!(code(egui::Key::OpenCurlyBracket), Some(0x1A));
+        assert_eq!(code(egui::Key::CloseCurlyBracket), Some(0x1B));
     }
 
     #[test]
