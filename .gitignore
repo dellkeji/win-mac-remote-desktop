@@ -1,5 +1,7 @@
 /target
 /target-static
+dist-share/
+dist-share.zip
 **/*.rs.bk
 Cargo.lock.orig
 .DS_Store

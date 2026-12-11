@@ -48,9 +48,17 @@ docs/plans/     设计与决策文档
 构建与测试：
 
 ```bash
-cargo build --workspace
-cargo test --workspace
+bash scripts/build.sh all        # clippy + 测试 + 客户端 + 静态单文件版（Windows）
+bash scripts/build.sh client     # 只编客户端（依赖 VC++ 运行库）
+bash scripts/build.sh static     # 单文件客户端（分发用，无运行库依赖）
+bash scripts/build.sh package    # 收集 exe + Mac 安装包到 dist-share/，并打 zip
+bash scripts/build.sh mac        # 仅 macOS：构建并签名 Mac 端 App
+bash scripts/build.sh test       # 全量测试
+bash scripts/build.sh clippy     # clippy -D warnings
 ```
+
+Windows 上在 Git Bash 里运行；macOS 上直接运行同一个脚本，`all` 会构建 Mac 端。
+分发用的两个文件就是 `dist-share/` 里的 `win-client.exe` 与 `WinMacRemoteAgent.app`。
 
 `mac-agent` 的全部代码在 `#[cfg(target_os = "macos")]` 下，非 macOS 上编译为空 crate。
 
