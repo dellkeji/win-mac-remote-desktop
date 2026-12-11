@@ -1588,7 +1588,7 @@ impl App {
                 egui::RichText::new(&path_display)
                     .monospace()
                     .size(12.5)
-                    .color(egui::Color32::from_rgb(180, 190, 210)),
+                    .color(TEXT_MAIN),
             );
         });
         ui.add_space(2.0);
@@ -1636,7 +1636,7 @@ impl App {
         if browser.loading.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(egui::RichText::new("读取中…").color(egui::Color32::from_rgb(130, 140, 160)));
+                ui.label(egui::RichText::new("读取中…").color(TEXT_WEAK));
             });
         }
 
@@ -1660,13 +1660,13 @@ impl App {
                     };
                     let row_text = egui::RichText::new(format!("{icon}  {}", entry.name))
                         .size(13.5)
-                        .color(if selected {
-                            egui::Color32::WHITE
-                        } else {
-                            egui::Color32::from_rgb(220, 225, 235)
-                        });
+                        .color(if selected { egui::Color32::WHITE } else { TEXT_MAIN });
                     let row = egui::SelectableLabel::new(selected, row_text);
-                    let resp = ui.add(row);
+                    // 整行可点：名字再长也不会只剩文字宽度能选中。
+                    let resp = ui.add_sized(
+                        egui::vec2(ui.available_width(), 22.0),
+                        row,
+                    );
 
                     // 右侧大小
                     if !size_str.is_empty() {
@@ -1676,7 +1676,7 @@ impl App {
                             egui::Align2::RIGHT_CENTER,
                             &size_str,
                             egui::FontId::proportional(11.5),
-                            egui::Color32::from_rgb(120, 128, 150),
+                            TEXT_WEAK,
                         );
                     }
 
@@ -1701,6 +1701,9 @@ impl App {
                             browser.selected = None;
                         }
                     }
+                }
+                if entries.is_empty() && browser.loading.is_none() && browser.error.is_none() {
+                    ui.label(egui::RichText::new("（空目录）").size(12.5).color(TEXT_WEAK));
                 }
             });
 
@@ -1755,7 +1758,7 @@ impl App {
         ui.label(
             egui::RichText::new("也可以把文件拖拽到此窗口上传")
                 .size(11.5)
-                .color(egui::Color32::from_rgb(100, 110, 130)),
+                .color(TEXT_WEAK),
         );
 
         // 拖拽上传
@@ -1776,7 +1779,7 @@ impl App {
             ui.label(
                 egui::RichText::new("传输")
                     .size(12.0)
-                    .color(egui::Color32::from_rgb(140, 148, 162)),
+                    .color(TEXT_WEAK),
             );
             ui.add_space(2.0);
 
@@ -1821,30 +1824,22 @@ impl App {
                                     ui.label(
                                         egui::RichText::new(format!("{dir} {name}"))
                                             .size(12.5)
-                                            .color(egui::Color32::from_rgb(180, 188, 205)),
+                                            .color(TEXT_WEAK),
                                     );
                                 }
                                 Some(Ok(msg)) => {
                                     ui.label(
                                         egui::RichText::new(format!("✓ {dir} {name}"))
                                             .size(12.5)
-                                            .color(egui::Color32::from_rgb(80, 180, 100)),
-                                    );
-                                    if ui
-                                        .small_button(
-                                            egui::RichText::new("ℹ").size(11.0).color(
-                                                egui::Color32::from_rgb(120, 130, 150),
-                                            ),
-                                        )
-                                        .on_hover_text(msg)
-                                        .clicked()
-                                    {}
+                                            .color(egui::Color32::from_rgb(32, 150, 86)),
+                                    )
+                                    .on_hover_text(msg);
                                 }
                                 Some(Err(reason)) => {
                                     ui.label(
                                         egui::RichText::new(format!("✗ {dir} {name}"))
                                             .size(12.5)
-                                            .color(egui::Color32::from_rgb(220, 90, 70)),
+                                            .color(egui::Color32::from_rgb(198, 62, 62)),
                                     )
                                     .on_hover_text(reason);
                                 }
@@ -1856,7 +1851,7 @@ impl App {
                             .small_button(
                                 egui::RichText::new("清除已完成")
                                     .size(11.5)
-                                    .color(egui::Color32::from_rgb(120, 130, 150)),
+                                    .color(TEXT_WEAK),
                             )
                             .clicked()
                     {
