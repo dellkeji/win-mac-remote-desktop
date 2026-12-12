@@ -1,4 +1,4 @@
-# Win → Mac 远程桌面（内部自研）
+# Win → Mac 远程桌面
 
 Windows 控制 Mac 的低延迟远程桌面。组内几个人使用，局域网 / 公司 VPN 内直连，无服务端。
 目标机器是**没有显示器的 Mac Studio**：Mac 端自己创建并常驻一块虚拟显示器。
@@ -6,7 +6,7 @@ Windows 控制 Mac 的低延迟远程桌面。组内几个人使用，局域网 
 设计文档：
 
 - [操作手册（逐步对照版）](docs/使用手册.md)
-- [自研设计方案](docs/plans/2026-11-27-win-mac-remote-desktop-design.md)
+- [设计方案](docs/plans/2026-11-27-win-mac-remote-desktop-design.md)
 - [方案对比与决策记录](docs/plans/2026-11-27-mac-remote-access-options.md)
 - [M0 验证结果](docs/plans/2026-11-27-m0-results.md)
 
