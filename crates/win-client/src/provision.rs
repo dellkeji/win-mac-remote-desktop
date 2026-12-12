@@ -189,6 +189,7 @@ pub fn spawn_provision(
     host: String,
     username: String,
     password: String,
+    app: Option<std::path::PathBuf>,
     lines: std::sync::mpsc::Sender<String>,
     result: std::sync::mpsc::Sender<Result<String>>,
 ) {
@@ -204,7 +205,7 @@ pub fn spawn_provision(
             }
         };
         let lines_main = lines.clone();
-        let bundle = find_app_bundle();
+        let bundle = app.filter(|path| is_app_bundle(path)).or_else(find_app_bundle);
         let outcome = match bundle {
             Some(app_dir) => {
                 let _ = lines_main.send(format!("[init] 使用本机安装包：{}", app_dir.display()));
@@ -238,6 +239,12 @@ pub fn spawn_provision(
 const INSTALL_SH: &str = include_str!("../../../scripts/mac/install.sh");
 const START_SH: &str = include_str!("../../../scripts/mac/start-agent.sh");
 
+/// 是否是完整的 App 包（必须同时有主进程与采集助手）。
+pub fn is_app_bundle(path: &std::path::Path) -> bool {
+    path.join("Contents/MacOS/remote-agent").is_file()
+        && path.join("Contents/MacOS/remote-agent-helper").is_file()
+}
+
 /// 在客户端附近找一份可上传的 .app（由任意一台 Mac 构建好、签名后拷过来）。
 pub fn find_app_bundle() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -255,7 +262,7 @@ pub fn find_app_bundle() -> Option<std::path::PathBuf> {
             None => break,
         }
     }
-    candidates.into_iter().find(|path| path.is_dir())
+    candidates.into_iter().find(|path| is_app_bundle(path))
 }
 
 /// 把 .app 与脚本打成一个 tar.gz；内容布局与源码模式一致。
@@ -542,6 +549,18 @@ fn base64_encode(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_bundle_requires_both_binaries() {
+        let dir = std::env::temp_dir().join(format!("wmr-app-{}", std::process::id()));
+        let macos = dir.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(macos.join("remote-agent"), b"x").unwrap();
+        assert!(!is_app_bundle(&dir));
+        std::fs::write(macos.join("remote-agent-helper"), b"x").unwrap();
+        assert!(is_app_bundle(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn ssh_host_strips_port_and_brackets() {

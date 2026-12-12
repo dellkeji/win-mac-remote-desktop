@@ -155,6 +155,9 @@ impl Host {
 pub struct HostBook {
     #[serde(default)]
     pub hosts: Vec<Host>,
+    /// 用户手动选择的 Mac 安装包路径；None = 按 exe 位置自动查找。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_app: Option<String>,
 }
 
 impl HostBook {

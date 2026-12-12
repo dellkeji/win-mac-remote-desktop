@@ -362,6 +362,8 @@ struct App {
     restart_warned: bool,
     /// 正在等用户确认是否更新 Mac 端。
     confirm_update: bool,
+    /// 手动选择安装包时的校验错误，只在更新对话框里显示。
+    agent_app_error: Option<String>,
     /// 这次重启是切回窗口时补的，可以跳过 2 分钟冷却。
     restart_force: bool,
     /// 上一帧窗口是否聚焦，用于识别“切回来”这个动作。
@@ -416,6 +418,7 @@ impl App {
             restart_last: None,
             restart_warned: false,
             confirm_update: false,
+            agent_app_error: None,
             restart_force: false,
             was_focused: true,
         };
@@ -462,6 +465,7 @@ impl App {
             addr.clone(),
             username.clone(),
             password.clone(),
+            self.agent_bundle(),
             line_tx,
             result_tx,
         );
@@ -798,6 +802,16 @@ impl App {
         }
     }
 
+    /// 当前使用的 Mac 安装包：优先手动选择，其次按 exe 位置自动查找。
+    fn agent_bundle(&self) -> Option<PathBuf> {
+        self.book
+            .agent_app
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|path| provision::is_app_bundle(path))
+            .or_else(provision::find_app_bundle)
+    }
+
     /// 上传本机安装包并重启 Mac 端服务（不改认证配置、不改启动参数）。
     fn start_update(&mut self) {
         let Some(net) = self.net.as_ref() else {
@@ -829,9 +843,9 @@ impl App {
             self.error = Some("更新需要该设备的用户名和密码，请先在登录时勾选「记住密码」".to_owned());
             return;
         }
-        let Some(app) = provision::find_app_bundle() else {
+        let Some(app) = self.agent_bundle() else {
             self.error =
-                Some("没有找到 WinMacRemoteAgent.app，把它放在客户端同目录或 dist/ 下".to_owned());
+                Some("没有找到 WinMacRemoteAgent.app，请在更新对话框里选择安装包".to_owned());
             return;
         };
         let (line_tx, line_rx) = mpsc::channel();
@@ -1460,7 +1474,7 @@ impl App {
         let detail = net.detail.clone();
         let addr = net.host_addr.clone();
         let restarting = self.restart_rx.is_some();
-        let has_bundle = provision::find_app_bundle().is_some();
+        let has_bundle = self.agent_bundle().is_some();
         let mut reinit = false;
         let mut diagnose = false;
 
@@ -2909,18 +2923,57 @@ impl App {
                         .size(12.5)
                         .color(TEXT_WEAK),
                 );
-                if let Some(app) = provision::find_app_bundle() {
-                    ui.add_space(6.0);
-                    ui.label(
+                let bundle = self.agent_bundle();
+                ui.add_space(6.0);
+                match &bundle {
+                    Some(app) => ui.label(
                         egui::RichText::new(app.display().to_string())
                             .monospace()
                             .size(12.0)
-                            .color(TEXT_WEAK),
-                    );
+                            .color(TEXT_MAIN),
+                    ),
+                    None => ui.colored_label(
+                        egui::Color32::from_rgb(198, 62, 62),
+                        "没有找到安装包，请选择一个 WinMacRemoteAgent.app",
+                    ),
+                };
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(secondary_button("选择安装包…")).clicked() {
+                        if let Some(dir) = rfd::FileDialog::new()
+                            .set_title("选择 WinMacRemoteAgent.app")
+                            .pick_folder()
+                        {
+                            if provision::is_app_bundle(&dir) {
+                                self.book.agent_app = Some(dir.display().to_string());
+                                let _ = self.book.save();
+                                self.agent_app_error = None;
+                            } else {
+                                self.agent_app_error = Some(
+                                    "这个文件夹不是有效的 WinMacRemoteAgent.app\
+（缺少 Contents/MacOS/remote-agent）"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                    }
+                    if self.book.agent_app.is_some()
+                        && ui.add(secondary_button("恢复自动查找")).clicked()
+                    {
+                        self.book.agent_app = None;
+                        let _ = self.book.save();
+                        self.agent_app_error = None;
+                    }
+                });
+                if let Some(error) = &self.agent_app_error {
+                    ui.colored_label(egui::Color32::from_rgb(198, 62, 62), error);
                 }
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    if ui.add(primary_button("更新")).clicked() {
+                    if ui
+                        .add_enabled(bundle.is_some(), primary_button("更新"))
+                        .clicked()
+                    {
                         start = true;
                     }
                     if ui.add(secondary_button("取消")).clicked() {
