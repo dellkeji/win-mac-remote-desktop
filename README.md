@@ -1,5 +1,8 @@
 # Win → Mac 远程桌面
 
+[![CI](https://github.com/dellkeji/win-mac-remote-desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/dellkeji/win-mac-remote-desktop/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Windows 控制 Mac 的低延迟远程桌面，适合小团队协作：局域网 / VPN 内直连，不需要服务端，
 成员各自装一个客户端就能连到同一台 Mac。
 目标机器可以是**没有显示器的 Mac**：Mac 端自己创建并常驻一块虚拟显示器。
@@ -10,6 +13,16 @@ Windows 控制 Mac 的低延迟远程桌面，适合小团队协作：局域网 
 - [设计方案](docs/plans/2026-11-27-win-mac-remote-desktop-design.md)
 - [方案对比与决策记录](docs/plans/2026-11-27-mac-remote-access-options.md)
 - [M0 验证结果](docs/plans/2026-11-27-m0-results.md)
+
+## 特性
+
+- **低延迟画面**：ScreenCaptureKit 采集 → H.264 硬编 → QUIC 传输 → 客户端软解。
+- **无头 Mac 可用**：Mac 端自建并常驻一块虚拟显示器，不接显示器也能连。
+- **键鼠与剪贴板**：Windows 风格修饰键（`Ctrl` = Mac 的 `Command`），中文由 Mac 端输入法处理。
+- **文件传输**：浏览 Mac 的 home、下载、上传（可直接拖拽），走独立通道，不占画面带宽。
+- **权限自愈**：检测到缺少录屏权限时，客户端自动重启 Mac 端服务让授权生效。
+- **一键升级**：会话内点「更新 Mac 端」即可替换安装包并重启服务，不需要 SSH。
+- **多客户端**：允许多人同时连接同一台 Mac（输入不仲裁，建议一次一人操作）。
 
 ## 当前状态
 
@@ -43,8 +56,9 @@ crates/
   mac-agent/    Mac 端进程（仅 macOS 编译，Windows 上为空 crate）
   win-client/   Windows 客户端
 spikes/         Mac 采集编码助手（Swift）、虚拟显示器封装（Objective-C）、验证探针
-scripts/mac/    构建、签名、安装与启动脚本
-docs/plans/     设计与决策文档
+scripts/        scripts/build.sh 统一构建入口；scripts/mac/ 构建、签名、安装与启动
+docs/           使用手册（docs/使用手册.md）与设计、决策、验证记录
+.github/        CI 工作流、Issue 与 PR 模板
 ```
 
 构建与测试：
@@ -314,3 +328,13 @@ tccutil reset ScreenCapture com.winmacremote.probe     # 只重置本项目的�
   同一个人同时按住同一个键时，其中一方松开会让 Mac 上的该键直接抬起（HID 只有一份状态），
   所以多人协作时仍建议一次只有一人操作。
 - 全屏 1:1 模式未做，目前是自适应工作区的窗口模式；画面按窗口缩放，非整数缩放时小字会略糊。
+
+## 参与贡献
+
+- 缺陷与需求：用 Issue 模板提交。
+- 安全问题：按 [SECURITY.md](SECURITY.md) 私密报告，不要开公开 Issue。
+- 开发与提交规范：见 [CONTRIBUTING.md](CONTRIBUTING.md)；行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
+
+## 许可
+
+[MIT](LICENSE)
