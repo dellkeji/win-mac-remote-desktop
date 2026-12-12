@@ -569,62 +569,65 @@ impl App {
         let mut connect_anyway = false;
         let mut dismiss = false;
         egui::Window::new(title)
-        .collapsible(false)
-        .resizable(true)
-        .default_width(720.0)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
-            if running {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(match provision.kind {
-                        ProvisionKind::Diagnose => "正在收集 Mac 端状态…",
-                        ProvisionKind::Update => "正在上传并替换 Mac 端安装包…",
-                        ProvisionKind::Init => "正在通过 SSH 构建并启动服务，可能需要 1–2 分钟…",
+            .collapsible(false)
+            .resizable(true)
+            .default_width(720.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                if running {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(match provision.kind {
+                            ProvisionKind::Diagnose => "正在收集 Mac 端状态…",
+                            ProvisionKind::Update => "正在上传并替换 Mac 端安装包…",
+                            ProvisionKind::Init => {
+                                "正在通过 SSH 构建并启动服务，可能需要 1–2 分钟…"
+                            }
+                        });
                     });
-                });
-            } else if diagnostic {
-                ui.label(
-                    egui::RichText::new("诊断只读，不会影响当前连接")
-                        .size(12.5)
-                        .color(TEXT_WEAK),
-                );
-            }
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for line in &provision.log {
-                        ui.monospace(line);
-                    }
-                });
-            if let Some(finished) = &provision.finished {
-                ui.add_space(4.0);
-                match finished {
-                    Ok(message) => ui.colored_label(
-                        egui::Color32::from_rgb(32, 150, 86),
-                        format!("✓ {message}"),
-                    ),
-                    Err(error) => ui.colored_label(
-                        egui::Color32::from_rgb(198, 62, 62),
-                        format!("✗ {error}"),
-                    ),
-                };
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if !running {
-                    // 只有初始化需要"仍然连接"；诊断只读，更新会自动重连。
-                    if provision.kind == ProvisionKind::Init && ui.button("仍然连接").clicked() {
-                        connect_anyway = true;
-                    }
-                    if ui.button("关闭").clicked() {
-                        dismiss = true;
-                    }
+                } else if diagnostic {
+                    ui.label(
+                        egui::RichText::new("诊断只读，不会影响当前连接")
+                            .size(12.5)
+                            .color(TEXT_WEAK),
+                    );
                 }
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &provision.log {
+                            ui.monospace(line);
+                        }
+                    });
+                if let Some(finished) = &provision.finished {
+                    ui.add_space(4.0);
+                    match finished {
+                        Ok(message) => ui.colored_label(
+                            egui::Color32::from_rgb(32, 150, 86),
+                            format!("✓ {message}"),
+                        ),
+                        Err(error) => ui.colored_label(
+                            egui::Color32::from_rgb(198, 62, 62),
+                            format!("✗ {error}"),
+                        ),
+                    };
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if !running {
+                        // 只有初始化需要"仍然连接"；诊断只读，更新会自动重连。
+                        if provision.kind == ProvisionKind::Init && ui.button("仍然连接").clicked()
+                        {
+                            connect_anyway = true;
+                        }
+                        if ui.button("关闭").clicked() {
+                            dismiss = true;
+                        }
+                    }
+                });
             });
-        });
         if connect_anyway {
             if let Some(done) = self.provision.take() {
                 self.connect(
@@ -840,7 +843,8 @@ impl App {
             .position(|host| host.addr == addr)
             .unwrap_or(usize::MAX);
         if username.is_empty() || password.is_empty() {
-            self.error = Some("更新需要该设备的用户名和密码，请先在登录时勾选「记住密码」".to_owned());
+            self.error =
+                Some("更新需要该设备的用户名和密码，请先在登录时勾选「记住密码」".to_owned());
             return;
         }
         let Some(app) = self.agent_bundle() else {
@@ -874,7 +878,8 @@ impl App {
         });
     }
 
-    fn poll_network(&mut self, ctx: &egui::Context) {        if let Some(sink) = &self.audio_sink {
+    fn poll_network(&mut self, ctx: &egui::Context) {
+        if let Some(sink) = &self.audio_sink {
             let (chunks, peak) = sink.take_stats();
             self.audio_chunks = chunks;
             self.audio_peak = peak;
@@ -1542,8 +1547,11 @@ impl App {
                         reinit = true;
                     }
                     if connected {
-                        let file_btn_label =
-                            if self.file_browser.is_some() { "关闭文件" } else { "📁 文件" };
+                        let file_btn_label = if self.file_browser.is_some() {
+                            "关闭文件"
+                        } else {
+                            "📁 文件"
+                        };
                         if ui.add(secondary_button(file_btn_label)).clicked() {
                             if self.file_browser.is_some() {
                                 self.file_browser = None;
@@ -1800,13 +1808,9 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let close = ui
                     .add(
-                        egui::Button::new(
-                            egui::RichText::new("×")
-                                .size(16.0)
-                                .color(TEXT_WEAK),
-                        )
-                        .frame(false)
-                        .min_size(egui::vec2(26.0, 26.0)),
+                        egui::Button::new(egui::RichText::new("×").size(16.0).color(TEXT_WEAK))
+                            .frame(false)
+                            .min_size(egui::vec2(26.0, 26.0)),
                     )
                     .on_hover_text("关闭文件面板");
                 if close.clicked() {
@@ -1916,7 +1920,11 @@ impl App {
                 if entries.is_empty() && browser.loading.is_none() && browser.error.is_none() {
                     ui.add_space(12.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new("（空目录）").size(12.5).color(TEXT_WEAK));
+                        ui.label(
+                            egui::RichText::new("（空目录）")
+                                .size(12.5)
+                                .color(TEXT_WEAK),
+                        );
                     });
                 }
             });
@@ -1990,11 +1998,7 @@ impl App {
         if !browser.transfers.is_empty() {
             ui.separator();
             ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new("传输")
-                    .size(12.0)
-                    .color(TEXT_WEAK),
-            );
+            ui.label(egui::RichText::new("传输").size(12.0).color(TEXT_WEAK));
             ui.add_space(2.0);
 
             // 只保留最近 20 条，太多了卷走
@@ -2324,7 +2328,13 @@ const RESTART_MAX_TRIES: u32 = 6;
 const RESTART_FOCUS_GAP: Duration = Duration::from_secs(20);
 
 /// 是否允许再自动重启一次 Mac 端服务。
-fn restart_allowed(tries: u32, last: Option<Instant>, busy: bool, now: Instant, forced: bool) -> bool {
+fn restart_allowed(
+    tries: u32,
+    last: Option<Instant>,
+    busy: bool,
+    now: Instant,
+    forced: bool,
+) -> bool {
     let gap = if forced {
         RESTART_FOCUS_GAP
     } else {
@@ -2444,7 +2454,11 @@ fn file_row(
         );
         painter.rect_filled(tab, egui::CornerRadius::same(1), color);
     } else {
-        let color = if selected { egui::Color32::WHITE } else { TEXT_WEAK };
+        let color = if selected {
+            egui::Color32::WHITE
+        } else {
+            TEXT_WEAK
+        };
         let sheet = egui::Rect::from_center_size(icon_center, egui::vec2(10.0, 13.0));
         painter.rect_stroke(
             sheet,

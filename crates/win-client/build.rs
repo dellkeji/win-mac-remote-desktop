@@ -53,6 +53,9 @@ fn main() {
         Ok(status) if status.success() && out.is_file() => {
             println!("cargo:rustc-link-arg={}", out.display());
         }
-        other => println!("cargo:warning=图标资源编译失败：{other:?}（rc={}）", rc.display()),
+        other => println!(
+            "cargo:warning=图标资源编译失败：{other:?}（rc={}）",
+            rc.display()
+        ),
     }
 }

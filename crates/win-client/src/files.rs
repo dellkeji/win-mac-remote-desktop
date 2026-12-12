@@ -27,7 +27,9 @@ fn timeout_error(what: &str, duration: Duration) -> anyhow::Error {
 pub fn spawn(conn: quinn::Connection, events: mpsc::Sender<NetEvent>, op: FileOp) {
     tokio::spawn(async move {
         let id = match &op {
-            FileOp::List { id, .. } | FileOp::Download { id, .. } | FileOp::Upload { id, .. } => *id,
+            FileOp::List { id, .. } | FileOp::Download { id, .. } | FileOp::Upload { id, .. } => {
+                *id
+            }
         };
         if let Err(error) = run(&conn, &events, op).await {
             let _ = events.send(NetEvent::FileError {
@@ -102,9 +104,7 @@ async fn read_download_head(recv: &mut quinn::RecvStream) -> Result<u64> {
         bail!("{}", String::from_utf8_lossy(&message));
     }
     let mut size = [0u8; 8];
-    recv.read_exact(&mut size)
-        .await
-        .context("读文件大小失败")?;
+    recv.read_exact(&mut size).await.context("读文件大小失败")?;
     Ok(u64::from_be_bytes(size))
 }
 

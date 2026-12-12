@@ -212,10 +212,7 @@ mod tests {
     #[test]
     fn display_hides_default_port_only() {
         assert_eq!(display_address("192.168.1.10:40443"), "192.168.1.10");
-        assert_eq!(
-            display_address("192.168.1.10:50000"),
-            "192.168.1.10:50000"
-        );
+        assert_eq!(display_address("192.168.1.10:50000"), "192.168.1.10:50000");
         assert_eq!(display_address("mac.local:40443"), "mac.local");
         assert_eq!(display_address("[::1]:40443"), "[::1]");
         assert_eq!(display_address("[::1]:50000"), "[::1]:50000");

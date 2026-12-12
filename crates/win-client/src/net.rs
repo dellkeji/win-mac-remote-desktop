@@ -6,11 +6,11 @@ use anyhow::{bail, Context, Result};
 use proto::{FrameHeader, Hello, InputEvent, Message, MouseButton, StatusReport, PROTOCOL_VERSION};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use transport::{Fingerprint, Identity};
-use std::path::PathBuf;
 
 /// 文件操作请求。每条请求有一个调用方自分配的 id，结果会带同一个 id 返回。
 /// 文件内容一律流式读写本地磁盘，不经过内存整体缓冲。
@@ -105,13 +105,25 @@ pub enum NetEvent {
         entries: Vec<transport::Entry>,
     },
     /// 文件操作结果：下载完成。
-    FileDownloaded { id: u64, dest: PathBuf },
+    FileDownloaded {
+        id: u64,
+        dest: PathBuf,
+    },
     /// 文件操作进度（字节数）。
-    FileProgress { id: u64, done: u64, total: u64 },
+    FileProgress {
+        id: u64,
+        done: u64,
+        total: u64,
+    },
     /// 文件操作结果：上传成功。
-    FileUploaded { id: u64 },
+    FileUploaded {
+        id: u64,
+    },
     /// 文件操作结果：操作失败。
-    FileError { id: u64, reason: String },
+    FileError {
+        id: u64,
+        reason: String,
+    },
 }
 
 /// 已经发给远端的按下状态：断开时要全部抬起。
@@ -324,10 +336,10 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
     let mut next_generation = 0u64;
     let mut failures = 0u32;
     loop {
-                // 断线期间的输入和剪贴板一律扔掉，不能在下次 Welcome 后重新发送。
-                while io.input.try_recv().is_ok() {}
-                // 文件操作同样清空：在旧连接上发出的请求不应在新连接上重试。
-                while io.file_ops.try_recv().is_ok() {}
+        // 断线期间的输入和剪贴板一律扔掉，不能在下次 Welcome 后重新发送。
+        while io.input.try_recv().is_ok() {}
+        // 文件操作同样清空：在旧连接上发出的请求不应在新连接上重试。
+        while io.file_ops.try_recv().is_ok() {}
         let _ = io.events.send(NetEvent::Connecting);
         let handshake = async {
             let (mut session, learned) = match spec.fingerprint {

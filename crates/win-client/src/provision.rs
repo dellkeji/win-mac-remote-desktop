@@ -205,7 +205,9 @@ pub fn spawn_provision(
             }
         };
         let lines_main = lines.clone();
-        let bundle = app.filter(|path| is_app_bundle(path)).or_else(find_app_bundle);
+        let bundle = app
+            .filter(|path| is_app_bundle(path))
+            .or_else(find_app_bundle);
         let outcome = match bundle {
             Some(app_dir) => {
                 let _ = lines_main.send(format!("[init] 使用本机安装包：{}", app_dir.display()));
@@ -385,7 +387,16 @@ else
 fi
 echo UPDATED
 "#;
-    let output = run(host, 22, username, password, APPLY, Some(&encoded), &mut on_line).await?;
+    let output = run(
+        host,
+        22,
+        username,
+        password,
+        APPLY,
+        Some(&encoded),
+        &mut on_line,
+    )
+    .await?;
     if output.code != 0 || !output.stdout.contains("UPDATED") {
         bail!("更新失败（退出码 {}）", output.code);
     }
