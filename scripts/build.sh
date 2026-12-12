@@ -25,6 +25,19 @@ fail() {
   exit 1
 }
 
+# 发布产物不携带构建机的用户目录：把 cargo 缓存路径重映射成通用前缀。
+# （panic 信息里的 file!() 会带绝对路径，不处理会泄露构建机用户名。）
+remap_flags() {
+  local cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+  local rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+  if command -v cygpath >/dev/null 2>&1; then
+    cargo_home="$(cygpath -w "$cargo_home" 2>/dev/null || printf '%s' "$cargo_home")"
+    rustup_home="$(cygpath -w "$rustup_home" 2>/dev/null || printf '%s' "$rustup_home")"
+  fi
+  # 依赖源码在 cargo 缓存里；标准库的 panic 位置在 rustup 工具链里，两边都要重映射。
+  printf '%s' "--remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$rustup_home=/rustup"
+}
+
 need_cargo() {
   command -v cargo >/dev/null 2>&1 \
     || fail "找不到 cargo。请安装 rustup（cargo 会放在 ~/.cargo/bin）。"
@@ -45,14 +58,14 @@ cmd_test() {
 cmd_client() {
   need_cargo
   echo "==> 客户端（release）"
-  cargo build --release -p win-client
+  RUSTFLAGS="${RUSTFLAGS:-} $(remap_flags)" cargo build --release -p win-client
   echo "产物：target/release/win-client.exe"
 }
 
 cmd_static() {
   need_cargo
   echo "==> 客户端（静态 CRT 单文件）"
-  RUSTFLAGS="-C target-feature=+crt-static" \
+  RUSTFLAGS="-C target-feature=+crt-static $(remap_flags)" \
     CARGO_TARGET_DIR="$STATIC_DIR" \
     cargo build --release -p win-client
   echo "产物：target-static/release/win-client.exe"

@@ -212,6 +212,8 @@ PLIST
 
 echo "==> 编译 agent（release）"
 cd "$ROOT"
+# 发布产物不携带构建机的用户目录：panic 信息里的 file!() 会带绝对路径。
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rustup --remap-path-prefix=$ROOT=/src"
 cargo build --release -p mac-agent
 cp "$ROOT/target/release/remote-agent" "$STAGE_APP/Contents/MacOS/remote-agent"
 

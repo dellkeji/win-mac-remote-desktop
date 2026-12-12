@@ -1,1 +1,10 @@
+# 这些文件会同步到 macOS 或参与构建，统一用 LF：
+# Windows 上写成 CRLF 时，macOS 的 bash 会报 `set: pipefail\r: invalid option name`。
 *.sh text eol=lf
+*.swift text eol=lf
+*.m text eol=lf
+*.h text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.rc text eol=lf
+*.md text eol=lf
