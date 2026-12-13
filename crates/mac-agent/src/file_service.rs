@@ -22,15 +22,34 @@ fn allowed_root() -> PathBuf {
 
 /// 把客户端传来的路径解析为规范化的绝对路径。
 ///
-/// 客户端列表以 `/` 开头（协议约定），指向 home 下的位置；
-/// 服务端把它拼接到 home，再要求结果仍在 home 内。
+/// 接受三种写法，结果都必须落在 home 内：
+/// - `/Documents/a.pdf`：以 `/` 开头表示 home 下的位置（文件面板用）；
+/// - `~/Documents/a.pdf`：显式 home；
+/// - `/Users/<本机用户>/Documents/a.pdf`：Mac 的真实绝对路径，先剥掉 home 前缀。
+///
+/// 之后的越界检查（符号链接逃逸）在 [`real_within_home`] 里做。
 fn resolve_within_home(raw: &str) -> Result<PathBuf> {
-    let trimmed = raw.trim().trim_start_matches('/');
-    if trimmed.is_empty() {
-        return Ok(allowed_root());
+    resolve_under(&allowed_root(), raw)
+}
+
+/// 纯函数版本，便于单测指定 home。
+fn resolve_under(home: &Path, raw: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_prefix("~/").unwrap_or(trimmed);
+    let trimmed = if trimmed == "~" { "" } else { trimmed };
+
+    // 真实绝对路径：如果整段路径都在 home 下，就先剥掉 home 前缀。
+    // 用 strip_prefix 按路径分量比较，不依赖 is_absolute（Windows 上以 / 开头的路径不算绝对）。
+    let relative = match Path::new(trimmed).strip_prefix(home) {
+        Ok(rest) => rest.to_string_lossy().into_owned(),
+        Err(_) => trimmed.trim_start_matches('/').to_owned(),
+    };
+
+    let mut combined = home.to_path_buf();
+    if relative.is_empty() {
+        return Ok(combined);
     }
-    let mut combined = allowed_root();
-    for segment in trimmed.split('/') {
+    for segment in relative.split('/') {
         if segment.is_empty() || segment == "." {
             continue;
         }
@@ -292,6 +311,40 @@ mod tests {
         assert!(resolve_within_home("/Documents").is_ok());
         assert!(resolve_within_home("/../../etc/passwd").is_err());
         assert!(resolve_within_home("").is_ok()); // 根 = home
+    }
+
+    #[test]
+    fn accepts_home_relative_tilde_and_absolute() {
+        let home = PathBuf::from("/Users/macuser");
+        let documents = home.join("Documents");
+        // 面板用的相对写法
+        assert_eq!(resolve_under(&home, "/Documents").unwrap(), documents);
+        // 显式 home
+        assert_eq!(resolve_under(&home, "~/Documents").unwrap(), documents);
+        assert_eq!(resolve_under(&home, "~").unwrap(), home);
+        // Mac 真实绝对路径：剥掉 home 前缀
+        assert_eq!(
+            resolve_under(&home, "/Users/macuser/Documents").unwrap(),
+            documents
+        );
+        // 不带前导斜杠
+        assert_eq!(resolve_under(&home, "Documents").unwrap(), documents);
+        // 根与空串
+        assert_eq!(resolve_under(&home, "/").unwrap(), home);
+        assert_eq!(resolve_under(&home, "").unwrap(), home);
+        // home 之外的绝对路径按 home 相对处理（随后由越界检查兜底）
+        assert_eq!(
+            resolve_under(&home, "/etc/passwd").unwrap(),
+            home.join("etc").join("passwd")
+        );
+    }
+
+    #[test]
+    fn rejects_parent_segments_in_all_forms() {
+        let home = PathBuf::from("/Users/macuser");
+        assert!(resolve_under(&home, "/../etc/passwd").is_err());
+        assert!(resolve_under(&home, "~/../etc/passwd").is_err());
+        assert!(resolve_under(&home, "/Users/macuser/../etc").is_err());
     }
 
     #[test]

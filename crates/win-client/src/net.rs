@@ -26,6 +26,17 @@ pub enum FileOp {
     /// 把本机文件 local 上传到 Mac 的收件目录。
     Upload { id: u64, local: PathBuf },
 }
+impl FileOp {
+    pub fn id(&self) -> u64 {
+        match self {
+            FileOp::List { id, .. } | FileOp::Download { id, .. } | FileOp::Upload { id, .. } => *id,
+        }
+    }
+}
+
+/// 同时进行的文件操作上限：QUIC 双向流约 7 条可用，留出余量给画面与控制流。
+const MAX_ACTIVE_FILE_OPS: usize = 4;
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -98,6 +109,8 @@ pub enum NetEvent {
     Fingerprint(String),
     /// 密码错误：不再自动重连，交回界面重新输入。
     AuthFailed(String),
+    /// 文件操作真正开始执行（此前的排队状态由界面显示）。
+    FileStarted { id: u64 },
     /// 文件操作结果：列目录成功。
     FileListing {
         id: u64,
@@ -448,6 +461,11 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                     let _ = io.events.send(NetEvent::Status { generation, status });
                     let connected_at = Instant::now();
                     let mut sent = SentInputs::default();
+                    let (file_done_tx, mut file_done_rx) =
+                        tokio::sync::mpsc::unbounded_channel::<()>();
+                    let mut file_queue: std::collections::VecDeque<FileOp> =
+                        std::collections::VecDeque::new();
+                    let mut file_active = 0usize;
                     let control_read = read_control(receiver);
                     let receive_frame = || async {
                         loop {
@@ -535,10 +553,34 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                                 frame_read.set(receive_frame());
                             }
                             file_op = io.file_ops.recv() => {
-                                if let Some(op) = file_op {
-                                    crate::files::spawn(connection.clone(), io.events.clone(), op);
+                                match file_op {
+                                    Some(op) => file_queue.push_back(op),
+                                    None => {
+                                        // 发送端关闭：界面已退出。
+                                        io.state.generation.store(0, Ordering::Release);
+                                        let _ = release_remote(&mut sender, &mut sent, true).await;
+                                        connection.close(0u32.into(), b"UI closed");
+                                        return Ok(());
+                                    }
                                 }
                             }
+                            _ = file_done_rx.recv() => {
+                                file_active = file_active.saturating_sub(1);
+                            }
+                        }
+                        // 排队执行：超过上限的请求先等着，界面显示“排队中”。
+                        while file_active < MAX_ACTIVE_FILE_OPS {
+                            let Some(op) = file_queue.pop_front() else {
+                                break;
+                            };
+                            file_active += 1;
+                            let _ = io.events.send(NetEvent::FileStarted { id: op.id() });
+                            crate::files::spawn(
+                                connection.clone(),
+                                io.events.clone(),
+                                op,
+                                file_done_tx.clone(),
+                            );
                         }
                     };
                     io.state.generation.store(0, Ordering::Release);

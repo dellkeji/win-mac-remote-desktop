@@ -115,6 +115,8 @@ struct Transfer {
     total: u64,
     /// None = 进行中；Some(Ok) = 完成（附说明）；Some(Err) = 失败原因。
     result: Option<Result<String, String>>,
+    /// 还没轮到执行（超过并发上限时排队）。
+    queued: bool,
 }
 
 /// Mac 文件浏览器：目录列表 + 传输任务。路径以 `/` 开头，相对 Mac 的 home。
@@ -127,6 +129,10 @@ struct FileBrowser {
     transfers: Vec<Transfer>,
     next_id: u64,
     error: Option<String>,
+    /// 「按路径下载」输入框的内容。
+    path_input: String,
+    /// 输入框是否有焦点；有焦点时键盘不转发给 Mac。
+    path_input_focused: bool,
 }
 
 impl FileBrowser {
@@ -139,6 +145,8 @@ impl FileBrowser {
             transfers: Vec::new(),
             next_id: 1,
             error: None,
+            path_input: String::new(),
+            path_input_focused: false,
         }
     }
 
@@ -1032,11 +1040,19 @@ impl App {
                         }
                     }
                 }
+                NetEvent::FileStarted { id } => {
+                    if let Some(browser) = self.file_browser.as_mut() {
+                        if let Some(transfer) = browser.transfers.iter_mut().find(|t| t.id == id) {
+                            transfer.queued = false;
+                        }
+                    }
+                }
                 NetEvent::FileProgress { id, done, total } => {
                     if let Some(browser) = self.file_browser.as_mut() {
                         if let Some(transfer) = browser.transfers.iter_mut().find(|t| t.id == id) {
                             transfer.done = done;
                             transfer.total = total;
+                            transfer.queued = false;
                         }
                     }
                 }
@@ -1918,6 +1934,26 @@ impl App {
         });
         ui.add_space(2.0);
 
+        // 按路径下载：直接给 Mac 上的路径，不必先浏览到那一层。
+        ui.add_space(4.0);
+        let mut manual_download: Option<String> = None;
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 96.0).max(80.0);
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut browser.path_input)
+                    .desired_width(width)
+                    .hint_text("Mac 路径，如 ~/Documents/a.pdf"),
+            );
+            browser.path_input_focused = response.has_focus();
+            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.add(secondary_button("按路径下载")).clicked() || enter)
+                && !browser.path_input.trim().is_empty()
+            {
+                manual_download = Some(browser.path_input.trim().to_owned());
+            }
+        });
+        ui.add_space(2.0);
+
         // 错误提示
         if let Some(err) = &browser.error.clone() {
             ui.add_space(2.0);
@@ -1982,6 +2018,9 @@ impl App {
 
         // 下载触发
         if let Some(mac_path) = download_path {
+            self.trigger_download(mac_path);
+        }
+        if let Some(mac_path) = manual_download {
             self.trigger_download(mac_path);
         }
 
@@ -2064,6 +2103,18 @@ impl App {
                             let dir = if t.upload { "↑" } else { "↓" };
                             let name = t.label.rsplit('/').next().unwrap_or(&t.label);
                             match &t.result {
+                                None if t.queued => {
+                                    ui.label(
+                                        egui::RichText::new(format!("… {dir} {name}"))
+                                            .size(12.5)
+                                            .color(TEXT_WEAK),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("排队中")
+                                            .size(11.5)
+                                            .color(TEXT_WEAK),
+                                    );
+                                }
                                 None => {
                                     // 进行中
                                     let pct = if t.total > 0 {
@@ -2149,6 +2200,7 @@ impl App {
                 done: 0,
                 total: size,
                 result: None,
+                queued: true,
             });
             let _ = file_ops.send(net::FileOp::Upload { id, local: path });
         }
@@ -2172,6 +2224,7 @@ impl App {
             done: 0,
             total: size,
             result: None,
+            queued: true,
         });
         let _ = net.file_ops.send(net::FileOp::Upload { id, local: path });
     }
@@ -2198,6 +2251,7 @@ impl App {
                 done: 0,
                 total: 0,
                 result: None,
+                queued: true,
             });
             let _ = net.file_ops.send(net::FileOp::Download {
                 id,
@@ -2250,7 +2304,18 @@ impl App {
         }
         let _ = local_keys;
 
+        // 文件面板的路径输入框有焦点时，按键归输入框；只停发“按下”，
+        // 抬起照常发送，避免 Mac 上卡键。（按钮也会获得焦点，不能用
+        // wants_keyboard_input 判断，否则点过按钮键盘就全废了。）
+        let typing = self
+            .file_browser
+            .as_ref()
+            .is_some_and(|browser| browser.path_input_focused);
+
         for event in session.modifiers.update(modifiers) {
+            if typing && event.pressed {
+                continue;
+            }
             send_key(net, session, event.code, event.extended, event.pressed);
         }
 
@@ -2263,6 +2328,9 @@ impl App {
             } = event
             {
                 if ctrl_alt && matches!(key, egui::Key::Q | egui::Key::S) {
+                    continue;
+                }
+                if typing && *pressed {
                     continue;
                 }
                 if let Some(scan) = keys::scan_code_for(*key) {

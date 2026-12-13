@@ -23,14 +23,25 @@ fn timeout_error(what: &str, duration: Duration) -> anyhow::Error {
     anyhow::anyhow!("{what}超时（{} 秒无响应）", duration.as_secs())
 }
 
+/// 任务结束（成功、失败或 panic）时通知网络循环释放一个并发名额。
+struct DoneGuard(tokio::sync::mpsc::UnboundedSender<()>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
 /// 在当前连接上异步执行一次文件操作。
-pub fn spawn(conn: quinn::Connection, events: mpsc::Sender<NetEvent>, op: FileOp) {
+pub fn spawn(
+    conn: quinn::Connection,
+    events: mpsc::Sender<NetEvent>,
+    op: FileOp,
+    done: tokio::sync::mpsc::UnboundedSender<()>,
+) {
     tokio::spawn(async move {
-        let id = match &op {
-            FileOp::List { id, .. } | FileOp::Download { id, .. } | FileOp::Upload { id, .. } => {
-                *id
-            }
-        };
+        let _guard = DoneGuard(done);
+        let id = op.id();
         if let Err(error) = run(&conn, &events, op).await {
             let _ = events.send(NetEvent::FileError {
                 id,
