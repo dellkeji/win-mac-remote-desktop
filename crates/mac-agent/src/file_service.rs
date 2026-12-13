@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use transport::files as fileproto;
 
@@ -139,6 +139,12 @@ async fn handle_stream(
             let path = fileproto::get_str(head, &mut cursor)?;
             download(send, recv, &path).await
         }
+        fileproto::OP_DOWNLOAD_RESUME => {
+            let mut cursor = 1usize;
+            let path = fileproto::get_str(head, &mut cursor)?;
+            let offset = fileproto::get_u64(head, &mut cursor)?;
+            download_from(send, &path, offset).await
+        }
         fileproto::OP_UPLOAD => {
             let mut cursor = 1usize;
             let name = fileproto::get_str(head, &mut cursor)?;
@@ -161,7 +167,7 @@ fn request_complete(head: &[u8]) -> bool {
     let str_len = u32::from_be_bytes(head[1..5].try_into().expect("已确认 4 字节")) as usize;
     match head[0] {
         fileproto::OP_LIST | fileproto::OP_DOWNLOAD => head.len() >= 5 + str_len,
-        fileproto::OP_UPLOAD => head.len() >= 5 + str_len + 8,
+        fileproto::OP_UPLOAD | fileproto::OP_DOWNLOAD_RESUME => head.len() >= 5 + str_len + 8,
         _ => true, // 未知操作码，直接交给 handler 报错
     }
 }
@@ -205,6 +211,11 @@ async fn download(
     _recv: &mut quinn::RecvStream,
     raw: &str,
 ) -> Result<()> {
+    download_from(send, raw, 0).await
+}
+
+/// 从 `offset` 开始发送文件；响应头与完整下载一致（状态 + 文件总大小）。
+async fn download_from(send: &mut quinn::SendStream, raw: &str, offset: u64) -> Result<()> {
     let target = resolve_within_home(raw)?;
     let real = real_within_home(&target).await?;
     let metadata = tokio::fs::metadata(&real)
@@ -226,10 +237,24 @@ async fn download(
         }
     };
 
-    // 响应头：状态 + 大小
+    let total = metadata.len();
+    if offset > total {
+        let _ = send
+            .write_all(&fileproto::encode_err("续传偏移超出文件大小"))
+            .await;
+        return Ok(());
+    }
+
+    // 响应头：状态 + 大小（始终是文件总大小，客户端据此判断是否还要收）
     let mut head = fileproto::encode_ok();
-    head.extend_from_slice(&metadata.len().to_be_bytes());
+    head.extend_from_slice(&total.to_be_bytes());
     send.write_all(&head).await.context("写下载头失败")?;
+
+    if offset > 0 {
+        file.seek(std::io::SeekFrom::Start(offset))
+            .await
+            .context("定位文件失败")?;
+    }
 
     let mut buffer = vec![0u8; fileproto::CHUNK];
     loop {

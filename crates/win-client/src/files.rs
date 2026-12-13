@@ -140,6 +140,17 @@ async fn download(
     dest: &Path,
     progress: &mut impl FnMut(u64, u64),
 ) -> Result<()> {
+    let part = part_path(dest);
+    let meta = meta_path(dest);
+    // 上次中断留下的 .part 可以续传；服务端不认识续传操作码时自动回退成完整下载。
+    let existing = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+    if existing > 0 {
+        match resume_download(conn, path, &part, &meta, existing, progress).await? {
+            Resume::Done => return finish_download(dest, &part, &meta).await,
+            Resume::Restart => {}
+        }
+    }
+
     let (mut recv, total) = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let (mut send, mut recv) = conn.open_bi().await.context("打开文件流失败")?;
         send.write_all(&fileproto::encode_download(path))
@@ -152,30 +163,111 @@ async fn download(
     .await
     .map_err(|_| timeout_error("等待下载响应", REQUEST_TIMEOUT))??;
 
-    let part = part_path(dest);
-    match receive_body(&mut recv, &part, total, progress).await {
-        Ok(()) => tokio::fs::rename(&part, dest)
+    write_meta(&meta, total).await;
+    // 失败时保留 .part 与 .size，下次可以接着收。
+    receive_body(&mut recv, &part, 0, total, progress).await?;
+    finish_download(dest, &part, &meta).await
+}
+
+enum Resume {
+    /// 续传完成（或本来就已收齐）。
+    Done,
+    /// 残留不可用，需要完整重下。
+    Restart,
+}
+
+/// 记录远端文件的总大小：续传前用来确认残留确实是同一个文件。
+fn meta_path(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_owned();
+    name.push(".part.size");
+    PathBuf::from(name)
+}
+
+async fn write_meta(meta: &Path, total: u64) {
+    let _ = tokio::fs::write(meta, total.to_string()).await;
+}
+
+async fn read_meta(meta: &Path) -> Option<u64> {
+    tokio::fs::read_to_string(meta)
+        .await
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+async fn finish_download(dest: &Path, part: &Path, meta: &Path) -> Result<()> {
+    tokio::fs::rename(part, dest)
+        .await
+        .with_context(|| format!("保存到 {} 失败", dest.display()))?;
+    let _ = tokio::fs::remove_file(meta).await;
+    Ok(())
+}
+
+async fn resume_download(
+    conn: &quinn::Connection,
+    path: &str,
+    part: &Path,
+    meta: &Path,
+    offset: u64,
+    progress: &mut impl FnMut(u64, u64),
+) -> Result<Resume> {
+    let mut recv = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let (mut send, recv) = conn.open_bi().await.context("打开文件流失败")?;
+        send.write_all(&fileproto::encode_download_resume(path, offset))
             .await
-            .with_context(|| format!("保存到 {} 失败", dest.display())),
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&part).await;
-            Err(error)
-        }
+            .context("发送续传请求失败")?;
+        send.finish().context("结束请求失败")?;
+        Ok::<_, anyhow::Error>(recv)
+    })
+    .await
+    .map_err(|_| timeout_error("建立续传流", REQUEST_TIMEOUT))??;
+
+    let head = tokio::time::timeout(REQUEST_TIMEOUT, read_download_head(&mut recv))
+        .await
+        .map_err(|_| timeout_error("等待下载响应", REQUEST_TIMEOUT))?;
+    let total = match head {
+        Ok(total) => total,
+        // 旧版 Mac 端不认识续传操作码：丢弃残留，改为完整下载。
+        Err(error) if error.to_string().contains("未知操作码") => return Ok(Resume::Restart),
+        Err(error) => return Err(error),
+    };
+
+    // 残留与远端对不上（换了文件或文件被改动）：丢弃重来。
+    if read_meta(meta).await != Some(total) || total < offset {
+        let _ = tokio::fs::remove_file(part).await;
+        let _ = tokio::fs::remove_file(meta).await;
+        return Ok(Resume::Restart);
     }
+    if total == offset {
+        return Ok(Resume::Done);
+    }
+    write_meta(meta, total).await;
+    receive_body(&mut recv, part, offset, total, progress).await?;
+    Ok(Resume::Done)
 }
 
 async fn receive_body(
     recv: &mut quinn::RecvStream,
     part: &Path,
+    start: u64,
     total: u64,
     progress: &mut impl FnMut(u64, u64),
 ) -> Result<()> {
-    let mut file = tokio::fs::File::create(part)
-        .await
-        .with_context(|| format!("创建文件失败：{}", part.display()))?;
+    let mut file = if start > 0 {
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(part)
+            .await
+            .with_context(|| format!("续写文件失败：{}", part.display()))?
+    } else {
+        tokio::fs::File::create(part)
+            .await
+            .with_context(|| format!("创建文件失败：{}", part.display()))?
+    };
     let mut buffer = vec![0u8; fileproto::CHUNK];
-    let mut done = 0u64;
-    progress(0, total);
+    let mut done = start;
+    progress(done, total);
     loop {
         let n = tokio::time::timeout(STALL_TIMEOUT, recv.read(&mut buffer))
             .await

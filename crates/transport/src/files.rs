@@ -27,6 +27,8 @@ pub const OP_LIST: u8 = 0x01;
 pub const OP_DOWNLOAD: u8 = 0x02;
 /// 上传：把内容写到接收端的收件目录。
 pub const OP_UPLOAD: u8 = 0x03;
+/// 续传下载：从指定偏移量开始发送文件内容（响应头与下载一致）。
+pub const OP_DOWNLOAD_RESUME: u8 = 0x04;
 
 const STATUS_OK: u8 = 0x00;
 const STATUS_ERR: u8 = 0x01;
@@ -90,6 +92,13 @@ pub fn encode_list(path: &str) -> Vec<u8> {
 }
 
 /// 请求：下载。
+pub fn encode_download_resume(path: &str, offset: u64) -> Vec<u8> {
+    let mut out = vec![OP_DOWNLOAD_RESUME];
+    put_str(&mut out, path);
+    out.extend_from_slice(&offset.to_be_bytes());
+    out
+}
+
 pub fn encode_download(path: &str) -> Vec<u8> {
     let mut out = vec![OP_DOWNLOAD];
     put_str(&mut out, path);
@@ -236,6 +245,15 @@ mod tests {
         assert!(sanitize_relative_path("./").is_none());
         assert!(sanitize_relative_path("").is_none());
         assert!(sanitize_relative_path("a\u{0}b").is_none());
+    }
+
+    #[test]
+    fn download_resume_request_shape() {
+        let encoded = encode_download_resume("/Documents/a.bin", 4096);
+        assert_eq!(encoded[0], OP_DOWNLOAD_RESUME);
+        let mut cursor = 1usize;
+        assert_eq!(get_str(&encoded, &mut cursor).unwrap(), "/Documents/a.bin");
+        assert_eq!(get_u64(&encoded, &mut cursor).unwrap(), 4096);
     }
 
     #[test]
