@@ -2027,9 +2027,28 @@ impl App {
         // ── 底部操作 ──────────────────────────────────────────────────────────
         ui.separator();
         ui.add_space(4.0);
+        let selected_dir: Option<String> = self.file_browser.as_ref().and_then(|browser| {
+            browser
+                .selected
+                .and_then(|index| browser.entries.get(index))
+                .filter(|entry| entry.is_dir)
+                .map(|entry| FileBrowser::join(&browser.path, &entry.name))
+        });
         ui.horizontal(|ui| {
             if ui.add(primary_button("↑ 上传文件")).clicked() {
                 self.trigger_upload();
+            }
+            if ui.add(secondary_button("↑ 上传文件夹")).clicked() {
+                self.trigger_upload_folder();
+            }
+            if ui
+                .add_enabled(selected_dir.is_some(), secondary_button("↓ 下载文件夹"))
+                .on_hover_text("先在列表里单击选中一个目录")
+                .clicked()
+            {
+                if let Some(path) = selected_dir.clone() {
+                    self.trigger_download_folder(path);
+                }
             }
             let can_download = self
                 .file_browser
@@ -2202,8 +2221,88 @@ impl App {
                 result: None,
                 queued: true,
             });
-            let _ = file_ops.send(net::FileOp::Upload { id, local: path });
+            let _ = file_ops.send(net::FileOp::Upload {
+                id,
+                local: path,
+                remote: None,
+            });
         }
+    }
+
+    /// 选择一个本地文件夹，递归上传（保留子目录结构）。
+    fn trigger_upload_folder(&mut self) {
+        let Some(net) = self.net.as_ref() else {
+            return;
+        };
+        let file_ops = net.file_ops.clone();
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("选择要上传到 Mac 的文件夹")
+            .pick_folder()
+        else {
+            return;
+        };
+        let Some(browser) = self.file_browser.as_mut() else {
+            return;
+        };
+        let id = browser.alloc_id();
+        let label = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.display().to_string());
+        browser.transfers.push(Transfer {
+            id,
+            label,
+            upload: true,
+            done: 0,
+            total: 0,
+            result: None,
+            queued: true,
+        });
+        let _ = file_ops.send(net::FileOp::UploadTree { id, dir });
+    }
+
+    /// 递归下载 Mac 上的一个目录到本机。
+    fn trigger_download_folder(&mut self, mac_path: String) {
+        let Some(net) = self.net.as_ref() else {
+            return;
+        };
+        let file_ops = net.file_ops.clone();
+        let name = mac_path
+            .rsplit('/')
+            .next()
+            .unwrap_or("download")
+            .to_owned();
+        let Some(chosen) = rfd::FileDialog::new()
+            .set_title("选择保存位置（会在其下创建同名目录）")
+            .pick_folder()
+        else {
+            return;
+        };
+        // 目标已存在就加序号，不覆盖用户已有目录。
+        let mut dest = chosen.join(&name);
+        let mut serial = 1u32;
+        while dest.exists() {
+            dest = chosen.join(format!("{name}-{serial}"));
+            serial += 1;
+        }
+        let Some(browser) = self.file_browser.as_mut() else {
+            return;
+        };
+        let id = browser.alloc_id();
+        browser.transfers.push(Transfer {
+            id,
+            label: mac_path.clone(),
+            upload: false,
+            done: 0,
+            total: 0,
+            result: None,
+            queued: true,
+        });
+        let _ = file_ops.send(net::FileOp::DownloadTree {
+            id,
+            path: mac_path,
+            dest,
+        });
     }
 
     /// 把本地文件路径直接送上传（拖拽入口）。
@@ -2226,7 +2325,11 @@ impl App {
             result: None,
             queued: true,
         });
-        let _ = net.file_ops.send(net::FileOp::Upload { id, local: path });
+        let _ = net.file_ops.send(net::FileOp::Upload {
+            id,
+            local: path,
+            remote: None,
+        });
     }
 
     /// 用 rfd 保存对话框让用户选目标路径，然后触发下载。

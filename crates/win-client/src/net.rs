@@ -23,13 +23,29 @@ pub enum FileOp {
         path: String,
         dest: PathBuf,
     },
-    /// 把本机文件 local 上传到 Mac 的收件目录。
-    Upload { id: u64, local: PathBuf },
+    /// 递归下载整个目录到本机 dest 目录。
+    DownloadTree {
+        id: u64,
+        path: String,
+        dest: PathBuf,
+    },
+    /// 把本机文件 local 上传到 Mac 的收件目录；remote 给出子目录相对路径。
+    Upload {
+        id: u64,
+        local: PathBuf,
+        remote: Option<String>,
+    },
+    /// 递归上传整个目录。
+    UploadTree { id: u64, dir: PathBuf },
 }
 impl FileOp {
     pub fn id(&self) -> u64 {
         match self {
-            FileOp::List { id, .. } | FileOp::Download { id, .. } | FileOp::Upload { id, .. } => *id,
+            FileOp::List { id, .. }
+            | FileOp::Download { id, .. }
+            | FileOp::DownloadTree { id, .. }
+            | FileOp::Upload { id, .. }
+            | FileOp::UploadTree { id, .. } => *id,
         }
     }
 }

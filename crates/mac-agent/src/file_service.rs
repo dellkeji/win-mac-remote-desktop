@@ -252,15 +252,18 @@ async fn upload(
     size: u64,
     leftover: &[u8],
 ) -> Result<()> {
-    let name = fileproto::sanitize_file_name(raw_name)
+    // 上传文件夹时会带子目录：逐段清洗后仍落在收件目录内。
+    let name = fileproto::sanitize_relative_path(raw_name)
         .ok_or_else(|| anyhow::anyhow!("文件名不合法，已拒绝"))?;
     if size > 8 * 1024 * 1024 * 1024 {
         anyhow::bail!("文件超过 8 GiB，拒绝接收");
     }
-    tokio::fs::create_dir_all(inbox)
-        .await
-        .context("创建收件目录失败")?;
     let dest = inbox.join(&name);
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .context("创建收件目录失败")?;
+    }
     // 同名文件不覆盖：追加序号。用 Path 拆 stem / ext，避免手工字符串操作的边界问题。
     let mut final_path = dest.clone();
     let mut serial = 1u32;
@@ -272,7 +275,15 @@ async fn upload(
             .and_then(|s| s.to_str())
             .map(|s| format!(".{s}"))
             .unwrap_or_default();
-        final_path = inbox.join(format!("{stem}-{serial}{ext}"));
+        // 序号加在末段文件名上，目录结构保持不变。
+        let renamed = match p.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent
+                .join(format!("{stem}-{serial}{ext}"))
+                .to_string_lossy()
+                .into_owned(),
+            _ => format!("{stem}-{serial}{ext}"),
+        };
+        final_path = inbox.join(renamed);
         serial += 1;
     }
     let mut file = tokio::fs::File::create(&final_path)

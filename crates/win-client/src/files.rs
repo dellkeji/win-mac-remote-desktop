@@ -61,8 +61,16 @@ async fn run(conn: &quinn::Connection, events: &mpsc::Sender<NetEvent>, op: File
             download(conn, &path, &dest, &mut throttled(id, events)).await?;
             let _ = events.send(NetEvent::FileDownloaded { id, dest });
         }
-        FileOp::Upload { id, local } => {
-            upload(conn, &local, &mut throttled(id, events)).await?;
+        FileOp::DownloadTree { id, path, dest } => {
+            download_tree(conn, &path, &dest, &mut throttled(id, events)).await?;
+            let _ = events.send(NetEvent::FileDownloaded { id, dest });
+        }
+        FileOp::Upload { id, local, remote } => {
+            upload(conn, &local, remote.as_deref(), &mut throttled(id, events)).await?;
+            let _ = events.send(NetEvent::FileUploaded { id });
+        }
+        FileOp::UploadTree { id, dir } => {
+            upload_tree(conn, &dir, &mut throttled(id, events)).await?;
             let _ = events.send(NetEvent::FileUploaded { id });
         }
     }
@@ -191,12 +199,17 @@ async fn receive_body(
 async fn upload(
     conn: &quinn::Connection,
     local: &Path,
+    remote: Option<&str>,
     progress: &mut impl FnMut(u64, u64),
 ) -> Result<()> {
-    let name = local
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .context("本地路径没有文件名")?;
+    // 上传目录时用远端相对路径（子目录/文件名），单文件上传则只用文件名。
+    let name = match remote {
+        Some(relative) => relative.to_owned(),
+        None => local
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .context("本地路径没有文件名")?,
+    };
     let mut file = tokio::fs::File::open(local)
         .await
         .with_context(|| format!("打开 {} 失败", local.display()))?;
@@ -239,5 +252,153 @@ async fn upload(
         .map_err(|_| timeout_error("等待上传确认", REQUEST_TIMEOUT))?
         .context("读上传确认失败")?;
     fileproto::parse_status(&reply)?;
+    Ok(())
+}
+
+/// 远端路径拼接（与面板里的 join 一致：根是 `/`）。
+fn join_remote(path: &str, name: &str) -> String {
+    if path == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{}", path.trim_end_matches('/'), name)
+    }
+}
+
+/// 把远端相对路径变成本机可用的路径：替换 Windows 不允许的字符。
+fn safe_local_relative(relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .map(|segment| {
+            segment
+                .chars()
+                .map(|c| {
+                    if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+        })
+        .collect()
+}
+
+/// 递归列出远端目录里的文件：`(远端路径, 相对路径, 大小)`。
+fn collect_remote<'a>(
+    conn: &'a quinn::Connection,
+    remote_dir: &'a str,
+    relative: &'a str,
+    out: &'a mut Vec<(String, String, u64)>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+        for entry in list(conn, remote_dir).await? {
+            let remote = join_remote(remote_dir, &entry.name);
+            let relative_path = if relative.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{relative}/{}", entry.name)
+            };
+            if entry.is_dir {
+                collect_remote(conn, &remote, &relative_path, out).await?;
+            } else {
+                out.push((remote, relative_path, entry.size));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// 递归下载整个目录；进度按所有文件的总字节聚合。
+async fn download_tree(
+    conn: &quinn::Connection,
+    path: &str,
+    dest: &Path,
+    progress: &mut impl FnMut(u64, u64),
+) -> Result<()> {
+    let mut files = Vec::new();
+    collect_remote(conn, path, "", &mut files).await?;
+    if files.is_empty() {
+        bail!("目录里没有文件");
+    }
+    let total: u64 = files.iter().map(|file| file.2).sum();
+    tokio::fs::create_dir_all(dest)
+        .await
+        .with_context(|| format!("创建目录失败：{}", dest.display()))?;
+    let mut done = 0u64;
+    progress(0, total);
+    for (remote, relative, size) in files {
+        let local = dest.join(safe_local_relative(&relative));
+        if let Some(parent) = local.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("创建目录失败：{}", parent.display()))?;
+        }
+        download(conn, &remote, &local, &mut |file_done, _| {
+            progress(done + file_done, total)
+        })
+        .await?;
+        done += size;
+        progress(done, total);
+    }
+    Ok(())
+}
+
+/// 递归收集本机目录里的文件：`(本地路径, 相对路径)`；跳过符号链接，避免成环。
+fn collect_local(dir: &Path, relative: &str, out: &mut Vec<(PathBuf, String)>) -> Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("读取 {} 失败", dir.display()))? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let relative_path = if relative.is_empty() {
+            name
+        } else {
+            format!("{relative}/{name}")
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_local(&path, &relative_path, out)?;
+        } else if file_type.is_file() {
+            out.push((path, relative_path));
+        }
+    }
+    Ok(())
+}
+
+/// 递归上传整个目录；进度按所有文件的总字节聚合。
+async fn upload_tree(
+    conn: &quinn::Connection,
+    dir: &Path,
+    progress: &mut impl FnMut(u64, u64),
+) -> Result<()> {
+    if !dir.is_dir() {
+        bail!("不是目录：{}", dir.display());
+    }
+    let mut files = Vec::new();
+    collect_local(dir, "", &mut files)?;
+    if files.is_empty() {
+        bail!("目录里没有文件");
+    }
+    let mut sizes = Vec::with_capacity(files.len());
+    let mut total = 0u64;
+    for (path, _) in &files {
+        let size = std::fs::metadata(path)
+            .with_context(|| format!("读文件信息失败：{}", path.display()))?
+            .len();
+        sizes.push(size);
+        total += size;
+    }
+    let mut done = 0u64;
+    progress(0, total);
+    for ((path, relative), size) in files.iter().zip(sizes) {
+        upload(conn, path, Some(relative), &mut |file_done, _| {
+            progress(done + file_done, total)
+        })
+        .await?;
+        done += size;
+        progress(done, total);
+    }
     Ok(())
 }

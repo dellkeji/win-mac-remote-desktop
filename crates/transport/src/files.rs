@@ -191,9 +191,52 @@ pub fn sanitize_file_name(raw: &str) -> Option<String> {
     Some(last.to_owned())
 }
 
+/// 清洗“相对路径”（上传文件夹时用）：逐段清洗后用 `/` 连接。
+///
+/// 任何一段是 `.`、`..`、空串或含控制字符都整体拒绝，避免路径穿越。
+pub fn sanitize_relative_path(raw: &str) -> Option<String> {
+    let mut segments = Vec::new();
+    for part in raw.trim().split(['/', '\\']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if part == "." || part == ".." || part.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        segments.push(part.to_owned());
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_path_keeps_structure() {
+        assert_eq!(
+            sanitize_relative_path("sub/dir/a.txt").as_deref(),
+            Some("sub/dir/a.txt")
+        );
+        assert_eq!(
+            sanitize_relative_path("sub\\dir\\a.txt").as_deref(),
+            Some("sub/dir/a.txt")
+        );
+        assert_eq!(sanitize_relative_path("  a.txt  ").as_deref(), Some("a.txt"));
+    }
+
+    #[test]
+    fn relative_path_rejects_traversal() {
+        assert!(sanitize_relative_path("../a.txt").is_none());
+        assert!(sanitize_relative_path("sub/../../a.txt").is_none());
+        assert!(sanitize_relative_path("./").is_none());
+        assert!(sanitize_relative_path("").is_none());
+        assert!(sanitize_relative_path("a\u{0}b").is_none());
+    }
 
     #[test]
     fn list_request_round_trip() {
