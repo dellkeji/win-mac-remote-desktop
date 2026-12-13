@@ -187,6 +187,29 @@ impl HostBook {
         std::fs::rename(&temp, &path)
     }
 
+    /// 把地址簿里的明文密码迁到系统凭据管理器，返回迁移条数。
+    ///
+    /// 迁移失败时保留原明文，避免把用户的密码弄丢；调用方据此决定是否重写文件。
+    pub fn migrate_plaintext_passwords(&mut self) -> usize {
+        let mut moved = 0;
+        for host in self.hosts.iter_mut() {
+            let Some(password) = host.password.take() else {
+                continue;
+            };
+            if password.is_empty() {
+                continue;
+            }
+            match crate::secrets::store(&host.addr, &password) {
+                Ok(()) => moved += 1,
+                Err(error) => {
+                    eprintln!("[secrets] 迁移 {} 的密码失败：{error}", host.addr);
+                    host.password = Some(password);
+                }
+            }
+        }
+        moved
+    }
+
     /// 按地址匹配更新已有条目，返回索引。
     pub fn upsert(&mut self, host: Host) -> usize {
         if let Some(index) = self.hosts.iter().position(|item| item.addr == host.addr) {

@@ -15,6 +15,7 @@ mod hosts;
 mod keys;
 mod net;
 mod provision;
+mod secrets;
 mod video;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -384,8 +385,14 @@ impl App {
         };
         let clipboard = arboard::Clipboard::new().ok();
         let my_fingerprint = identity.fingerprint().to_hex();
+        let mut book = hosts::HostBook::load();
+        let migrated = book.migrate_plaintext_passwords();
+        if migrated > 0 {
+            let _ = book.save();
+            eprintln!("[secrets] 已把 {migrated} 条明文密码迁入系统凭据");
+        }
         let mut app = Self {
-            book: hosts::HostBook::load(),
+            book,
             selected: None,
             addr_input: String::new(),
             search: String::new(),
@@ -701,12 +708,13 @@ impl App {
             state: Arc::clone(&state),
             audio: self.audio_sink.clone(),
         };
-        // 记住密码：写回地址簿（仅当用户勾选）。
+        // 记住密码：存进系统凭据（仅当用户勾选）。
+        // 没勾选时保持现状——取消勾选由编辑对话框负责清理，
+        // 这里不能删，否则从地址簿直接连接会把已保存的密码删掉。
         if remember_password {
-            if let Some(index) = self.book.hosts.iter().position(|host| host.addr == addr) {
-                self.book.hosts[index].password = Some(password.clone());
-                self.book.hosts[index].remember_password = true;
-                let _ = self.book.save();
+            let host_index = self.book.hosts.iter().position(|host| host.addr == addr);
+            if let Some(index) = host_index {
+                self.store_password(index, &password);
             }
         }
         let worker = NetworkWorker::spawn(spec, self.identity.clone(), io);
@@ -769,7 +777,7 @@ impl App {
             return;
         };
         let username = host.username.clone();
-        let password = host.password.clone().unwrap_or_default();
+        let password = host_password(host);
         if username.is_empty() || password.is_empty() {
             if !self.restart_warned {
                 self.restart_warned = true;
@@ -815,6 +823,31 @@ impl App {
             .or_else(provision::find_app_bundle)
     }
 
+    /// 把密码存进系统凭据，并清掉地址簿里的明文。
+    fn store_password(&mut self, index: usize, password: &str) {
+        let Some(host) = self.book.hosts.get_mut(index) else {
+            return;
+        };
+        host.remember_password = true;
+        host.password = None;
+        let addr = host.addr.clone();
+        let _ = self.book.save();
+        if let Err(error) = secrets::store(&addr, password) {
+            log_line(&format!("{error}；密码未保存，下次需要重新输入"));
+        }
+    }
+
+    /// 删除已保存的密码（取消勾选“记住密码”或删除设备时）。
+    fn forget_password(&mut self, index: usize) {
+        let Some(host) = self.book.hosts.get_mut(index) else {
+            return;
+        };
+        host.password = None;
+        let addr = host.addr.clone();
+        let _ = self.book.save();
+        let _ = secrets::delete(&addr);
+    }
+
     /// 上传本机安装包并重启 Mac 端服务（不改认证配置、不改启动参数）。
     fn start_update(&mut self) {
         let Some(net) = self.net.as_ref() else {
@@ -826,7 +859,7 @@ impl App {
             match self.book.hosts.iter().find(|host| host.addr == addr) {
                 Some(host) => (
                     host.username.clone(),
-                    host.password.clone().unwrap_or_default(),
+                    host_password(host),
                     host.fingerprint
                         .as_deref()
                         .and_then(|hex| Fingerprint::parse_hex(hex).ok()),
@@ -971,7 +1004,7 @@ impl App {
                                 .book
                                 .hosts
                                 .get(host_index)
-                                .and_then(|h| h.password.clone())
+                                .map(host_password)
                                 .unwrap_or_default(),
                             remember: true,
                             auto_init: self
@@ -1135,7 +1168,8 @@ impl App {
             return;
         }
         self.pending_display = 0;
-        let has_password = host.password.as_deref().is_some_and(|p| !p.is_empty());
+        let password = host_password(&host);
+        let has_password = !password.is_empty();
         if has_password && !host.username.is_empty() {
             // 记住了凭据就不再问，但"从没成功连上过"的新机器要先初始化：
             // 否则会直接握手超时（那台 Mac 上根本没有 agent 在监听）。
@@ -1144,7 +1178,7 @@ impl App {
                 self.begin(
                     host.addr.clone(),
                     host.username.clone(),
-                    host.password.clone().unwrap_or_default(),
+                    password.clone(),
                     fingerprint,
                     index,
                     true,
@@ -1154,7 +1188,7 @@ impl App {
             self.connect(
                 host.addr.clone(),
                 host.username.clone(),
-                host.password.clone().unwrap_or_default(),
+                password.clone(),
                 fingerprint,
                 false,
             );
@@ -1406,12 +1440,15 @@ impl App {
                                 name: host.name.clone(),
                                 addr: host.display_addr(),
                                 username: host.username.clone(),
-                                password: host.password.clone().unwrap_or_default(),
+                                password: host_password(host),
                                 remember: host.remember_password,
                             });
                         }
                     }
                     if let Some(index) = remove {
+                        if let Some(host) = self.book.hosts.get(index) {
+                            let _ = secrets::delete(&host.addr);
+                        }
                         self.book.remove(index);
                         let _ = self.book.save();
                         self.selected = None;
@@ -2345,6 +2382,13 @@ fn restart_allowed(
         && last.is_none_or(|at| now.saturating_duration_since(at) >= gap)
 }
 
+/// 取某台设备的密码：优先系统凭据，其次地址簿里的遗留明文。
+fn host_password(host: &hosts::Host) -> String {
+    secrets::load(&host.addr)
+        .or_else(|| host.password.clone())
+        .unwrap_or_default()
+}
+
 fn send_key(net: &NetHandles, session: &mut SessionView, code: u8, extended: bool, pressed: bool) {
     net.send_input(
         &mut session.sent,
@@ -3085,12 +3129,14 @@ impl App {
                                     host.initialized = existing.initialized;
                                 }
                                 host.username = username.trim().to_owned();
-                                if remember && !password.is_empty() {
-                                    host.password = Some(password.clone());
-                                    host.remember_password = true;
-                                }
+                                host.remember_password = remember && !password.is_empty();
                                 let saved = self.book.upsert(host);
                                 let _ = self.book.save();
+                                if remember && !password.is_empty() {
+                                    self.store_password(saved, &password);
+                                } else {
+                                    self.forget_password(saved);
+                                }
                                 self.selected = Some(saved);
                                 close = true;
                             } else if let Err(reason) = normalized {
@@ -3190,9 +3236,12 @@ impl App {
                     if host != usize::MAX && remember {
                         if let Some(existing) = self.book.hosts.get_mut(host) {
                             existing.username = username.clone();
-                            existing.password = Some(password.clone());
+                            existing.password = None;
                             existing.remember_password = true;
                             let _ = self.book.save();
+                        }
+                        if !password.is_empty() {
+                            self.store_password(host, &password);
                         }
                     }
                     self.begin(addr, username, password, fingerprint, host, auto_init);
