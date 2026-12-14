@@ -337,6 +337,10 @@ struct App {
     book: hosts::HostBook,
     selected: Option<usize>,
     addr_input: String,
+    /// 打开地址簿时让地址输入框直接获得焦点。
+    focus_addr: bool,
+    /// 地址输入框是否有焦点（含回车失焦的那一帧）；用于避免和列表的 Enter 冲突。
+    addr_focused: bool,
     /// 设备列表搜索词。
     search: String,
     /// 下一帧把焦点交给搜索框（Ctrl+F 触发）。
@@ -413,6 +417,8 @@ impl App {
             book,
             selected: None,
             addr_input: String::new(),
+            focus_addr: true,
+            addr_focused: false,
             search: String::new(),
             focus_search: false,
             dialog: None,
@@ -1244,50 +1250,73 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new("WinMacRemote")
-                            .size(17.0)
-                            .strong()
-                            .color(TEXT_MAIN),
-                    );
-                    ui.add_space(20.0);
+                    // 窗口标题已经是 WinMacRemote，这里不再重复品牌名，改成说明这块是做什么的。
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("快速连接")
+                                .size(15.0)
+                                .strong()
+                                .color(TEXT_MAIN),
+                        );
+                        ui.label(
+                            egui::RichText::new("端口可省略，默认 40443 · 回车直接连接")
+                                .size(11.5)
+                                .color(TEXT_WEAK),
+                        );
+                    });
+                    ui.add_space(16.0);
                     // 输入框与主按钮成组：宽度固定，不再随窗口拉伸。
-                    let hint = "输入 Mac 的 IP 地址";
-                    ui.add(
+                    let response = ui.add(
                         egui::TextEdit::singleline(&mut self.addr_input)
-                            .hint_text(hint)
+                            .hint_text("Mac 地址，如 192.168.1.10:40443")
                             .background_color(FIELD_BG)
                             .text_color(TEXT_MAIN)
-                            .desired_width(300.0)
-                            .margin(egui::Margin::symmetric(10, 9)),
+                            .desired_width(320.0)
+                            .margin(egui::Margin::symmetric(10, 8)),
                     );
+                    if self.focus_addr {
+                        response.request_focus();
+                        self.focus_addr = false;
+                    }
+                    // 回车：聚焦时或刚失焦的那一帧都算（不同 egui 版本失焦的时机不一致）。
+                    self.addr_focused = response.has_focus() || response.lost_focus();
+                    let enter = self.addr_focused && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(8.0);
+                    let has_addr = !self.addr_input.trim().is_empty();
+                    // 没填地址时按钮是灰的，点了也不会报错刷屏。
                     let connect_button = egui::Button::new(
-                        egui::RichText::new("连接")
-                            .size(14.0)
-                            .color(egui::Color32::WHITE),
-                    )
-                    .fill(ACCENT)
-                    .corner_radius(8)
-                    .min_size(egui::vec2(72.0, 32.0));
-                    if ui.add(connect_button).clicked() {
-                        let addr = self.addr_input.trim().to_owned();
-                        if addr.is_empty() {
-                            self.error = Some("请先输入地址".to_owned());
-                        } else if let Some(index) =
-                            self.book.hosts.iter().position(|h| h.addr == addr)
-                        {
-                            self.start_host(index);
+                        egui::RichText::new("连接").size(14.0).color(if has_addr {
+                            egui::Color32::WHITE
                         } else {
-                            self.dialog = Some(Dialog::Login {
-                                host: usize::MAX,
-                                addr,
-                                username: String::new(),
-                                password: String::new(),
-                                remember: true,
-                                auto_init: true,
-                                error: None,
-                            });
+                            TEXT_WEAK
+                        }),
+                    )
+                    .fill(if has_addr { ACCENT } else { FIELD_BG })
+                    .corner_radius(8)
+                    .min_size(egui::vec2(76.0, 34.0));
+                    let clicked = ui.add(connect_button).clicked();
+                    if (has_addr && clicked) || (enter && has_addr) {
+                        // 先规范化再匹配地址簿：省略端口也能直接命中已保存的设备。
+                        match hosts::normalize_address(&self.addr_input) {
+                            Err(reason) => self.error = Some(reason),
+                            Ok(addr) => {
+                                self.error = None;
+                                if let Some(index) =
+                                    self.book.hosts.iter().position(|h| h.addr == addr)
+                                {
+                                    self.start_host(index);
+                                } else {
+                                    self.dialog = Some(Dialog::Login {
+                                        host: usize::MAX,
+                                        addr,
+                                        username: String::new(),
+                                        password: String::new(),
+                                        remember: true,
+                                        auto_init: true,
+                                        error: None,
+                                    });
+                                }
+                            }
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1414,8 +1443,9 @@ impl App {
                     if let Some(at) = next {
                         self.selected = visible.get(at).copied();
                     }
-                } else if enter && !search_focused {
-                    // 搜索框聚焦时不接管 Enter：中文输入法用它确认候选词。
+                } else if enter && !search_focused && !self.addr_focused {
+                    // 搜索框聚焦时不接管 Enter：中文输入法用它确认候选词；
+                    // 地址框聚焦时同理——那次回车属于“连接输入的地址”。
                     if let Some(index) = self.selected {
                         keyboard_connect = Some(index);
                     }
@@ -2037,8 +2067,8 @@ impl App {
                             .hint_text("Mac 路径，如 ~/Documents/a.pdf"),
                     );
                     browser.path_input_focused = response.has_focus();
-                    let enter =
-                        response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter = (response.has_focus() || response.lost_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     let has_text = !browser.path_input.trim().is_empty();
                     let go = ui
                         .add_enabled(
