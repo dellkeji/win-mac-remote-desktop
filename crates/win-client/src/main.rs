@@ -2120,7 +2120,8 @@ impl App {
                     for t in &browser.transfers {
                         ui.horizontal(|ui| {
                             let dir = if t.upload { "↑" } else { "↓" };
-                            let name = t.label.rsplit('/').next().unwrap_or(&t.label);
+                            // Windows 路径用反斜杠，两种分隔符都要截。
+                            let name = t.label.rsplit(['/', '\\']).next().unwrap_or(&t.label);
                             match &t.result {
                                 None if t.queued => {
                                     ui.label(

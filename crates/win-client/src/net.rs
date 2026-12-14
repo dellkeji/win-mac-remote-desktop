@@ -570,7 +570,15 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                             }
                             file_op = io.file_ops.recv() => {
                                 match file_op {
-                                    Some(op) => file_queue.push_back(op),
+                                    Some(op) => {
+                                        crate::log_line(&format!(
+                                            "文件操作入队：id={}（排队 {}，进行中 {}）",
+                                            op.id(),
+                                            file_queue.len() + 1,
+                                            file_active
+                                        ));
+                                        file_queue.push_back(op);
+                                    }
                                     None => {
                                         // 发送端关闭：界面已退出。
                                         io.state.generation.store(0, Ordering::Release);
@@ -591,6 +599,12 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                             };
                             file_active += 1;
                             let _ = io.events.send(NetEvent::FileStarted { id: op.id() });
+                            crate::log_line(&format!(
+                                "文件操作开始：id={}（进行中 {}，剩余排队 {}）",
+                                op.id(),
+                                file_active,
+                                file_queue.len()
+                            ));
                             crate::files::spawn(
                                 connection.clone(),
                                 io.events.clone(),
