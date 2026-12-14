@@ -2,7 +2,7 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.2.0] - 2026-12-14
 
 ### 新增
 
@@ -11,6 +11,15 @@
 - 文件传输：下载断点续传（保留 `.part` 与 `.part.size`，远端变化或服务端不支持时自动重下）。
 - 文件传输：并发上限 4 条，超出的排队并在面板显示「排队中」。
 - 地址簿密码改存 Windows 凭据管理器，`hosts.json` 不再落明文；旧明文密码启动时自动迁移。
+
+### 变更
+
+- 文件面板改为 iOS 扁平风格：分组浅灰背景、白色圆角卡片、蓝色强调、44pt 行高、细分隔线。
+- 文件操作排队与开始会写入 `client.log`，便于确认并发上限。
+
+### 修复
+
+- 上传任务在传输列表里显示完整 Windows 路径（现只显示文件名）。
 
 ## [0.1.0] - 2026-12-12
 
@@ -48,4 +57,5 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.2.0]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.0
 [0.1.0]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.1.0
