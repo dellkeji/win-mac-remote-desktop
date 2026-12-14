@@ -36,6 +36,9 @@ use transport::{Fingerprint, Identity};
 /// 与 RealVNC 的"记住密码"同级别；不要把地址簿文件放到共享目录。
 const DEFAULT_BITRATE_KBPS: u32 = 12_000;
 
+/// 画质档位：名称 + 码率（kbps）。点击顶栏「画质」循环切换，立即生效。
+const QUALITY_TIERS: [(&str, u32); 3] = [("标准", 12_000), ("高清", 20_000), ("超清", 32_000)];
+
 #[derive(Default)]
 struct Cli {
     addr: Option<String>,
@@ -201,6 +204,8 @@ struct SessionView {
     errors: u64,
     request_keyframe_at: Option<Instant>,
     stats: Stats,
+    /// 纹理用最近邻（放大或 1:1 时更锐利）；缩小时用线性。
+    use_nearest: bool,
 }
 
 struct Stats {
@@ -240,6 +245,7 @@ impl Default for SessionView {
             blocked_buttons: [false; 3],
             errors: 0,
             request_keyframe_at: None,
+            use_nearest: false,
             stats: Stats::default(),
         }
     }
@@ -351,6 +357,10 @@ struct App {
     audio_dump: Option<(PathBuf, u64)>,
     snapshot_start: Instant,
     bitrate: u32,
+    /// 当前画质档位（QUALITY_TIERS 下标）。
+    quality: usize,
+    /// 实际像素：1:1 显示、不缩放（最清晰，可滚动）。
+    actual_pixels: bool,
     pending_display: u8,
     audio_chunks: u64,
     audio_peak: u32,
@@ -420,6 +430,8 @@ impl App {
             audio_dump: cli.audio_dump.clone(),
             snapshot_start: Instant::now(),
             bitrate: cli.bitrate.unwrap_or(DEFAULT_BITRATE_KBPS),
+            quality: 0,
+            actual_pixels: false,
             pending_display: cli.display,
             audio_chunks: 0,
             audio_peak: 0,
@@ -1535,6 +1547,7 @@ impl App {
         let has_bundle = self.agent_bundle().is_some();
         let mut reinit = false;
         let mut diagnose = false;
+        let mut quality_changed = false;
 
         egui::TopBottomPanel::top("session_top").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1574,6 +1587,32 @@ impl App {
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if connected {
+                        let tier = QUALITY_TIERS[self.quality % QUALITY_TIERS.len()];
+                        if ui
+                            .add(secondary_button(&format!("画质：{}", tier.0)))
+                            .on_hover_text(
+                                "点击切换码率：标准 12 Mbps / 高清 20 Mbps / 超清 32 Mbps",
+                            )
+                            .clicked()
+                        {
+                            self.quality = (self.quality + 1) % QUALITY_TIERS.len();
+                            self.bitrate = QUALITY_TIERS[self.quality].1;
+                            quality_changed = true;
+                        }
+                        let pixel_label = if self.actual_pixels {
+                            "适应窗口"
+                        } else {
+                            "实际像素"
+                        };
+                        if ui
+                            .add(secondary_button(pixel_label))
+                            .on_hover_text("实际像素：1:1 不缩放，小字最清晰，可滚动查看")
+                            .clicked()
+                        {
+                            self.actual_pixels = !self.actual_pixels;
+                        }
+                    }
                     let details = if self.show_stats {
                         "隐藏详情"
                     } else {
@@ -1627,29 +1666,68 @@ impl App {
             });
         });
 
+        if quality_changed {
+            if let Some(net) = self.net.as_ref() {
+                net.send_message(Message::SetQuality(proto::QualitySettings {
+                    mode: proto::QualityMode::Text,
+                    max_fps: 30,
+                    max_bitrate_kbps: self.bitrate,
+                }));
+                let tier = QUALITY_TIERS[self.quality % QUALITY_TIERS.len()];
+                log_line(&format!("画质切换：{}（{} kbps）", tier.0, self.bitrate));
+            }
+        }
+
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
             .show(ctx, |ui| {
-                let size = ui.available_size();
-                let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-                let painter = ui.painter();
-                let mut image_rect = rect;
-                if let Some(session) = self.session.as_ref() {
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                let panel_rect = ui.max_rect();
+                let mut image_rect = panel_rect;
+                if let Some(session) = self.session.as_mut() {
                     let (w, h) = session.decoder.size();
                     if w > 0 && h > 0 {
-                        let scale = (rect.width() / w as f32).min(rect.height() / h as f32);
-                        let image_size = egui::vec2(w as f32 * scale, h as f32 * scale);
-                        image_rect = egui::Rect::from_center_size(rect.center(), image_size);
-                        if let Some(texture) = &session.texture {
-                            painter.image(
-                                texture.id(),
-                                image_rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                egui::Color32::WHITE,
-                            );
+                        if self.actual_pixels {
+                            // 1:1 实际像素：最近邻、不缩放，放进可滚动区域。
+                            session.use_nearest = true;
+                            let avail = ui.available_size();
+                            egui::ScrollArea::both()
+                                .id_salt("actual_pixels")
+                                .auto_shrink([false, false])
+                                .max_width(avail.x)
+                                .max_height(avail.y)
+                                .show(ui, |ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(w as f32, h as f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    image_rect = rect;
+                                    if let Some(texture) = &session.texture {
+                                        ui.painter().image(
+                                            texture.id(),
+                                            rect,
+                                            uv,
+                                            egui::Color32::WHITE,
+                                        );
+                                    }
+                                });
+                        } else {
+                            let size = ui.available_size();
+                            let (rect, _) =
+                                ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                            let scale = (rect.width() / w as f32).min(rect.height() / h as f32);
+                            // 放大或 1:1 用最近邻（像素锐利），缩小用线性（不闪烁）。
+                            session.use_nearest = scale >= 0.999;
+                            let image_size = egui::vec2(w as f32 * scale, h as f32 * scale);
+                            image_rect = egui::Rect::from_center_size(rect.center(), image_size);
+                            if let Some(texture) = &session.texture {
+                                ui.painter().image(
+                                    texture.id(),
+                                    image_rect,
+                                    uv,
+                                    egui::Color32::WHITE,
+                                );
+                            }
                         }
                     }
                     if let Some(stats) = self.show_stats.then(|| {
@@ -1701,7 +1779,7 @@ impl App {
                 if !connected {
                     // 连接建立前：画一张居中的状态卡片，而不是整屏黑底上的一行字。
                     let card =
-                        egui::Rect::from_center_size(rect.center(), egui::vec2(380.0, 150.0));
+                        egui::Rect::from_center_size(panel_rect.center(), egui::vec2(380.0, 150.0));
                     let painter = ui.painter();
                     painter.rect_filled(
                         card,
@@ -1743,7 +1821,6 @@ impl App {
                 if connected {
                     self.handle_remote_input(ctx, image_rect);
                 }
-                let _ = response;
             });
 
         // 未连接时也允许用快捷键退出
@@ -3000,12 +3077,14 @@ fn upload_texture(ctx: &egui::Context, session: &mut SessionView) {
             .extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
     }
     let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &session.rgba);
+    let options = if session.use_nearest {
+        egui::TextureOptions::NEAREST
+    } else {
+        egui::TextureOptions::LINEAR
+    };
     match session.texture.as_mut() {
-        Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-        None => {
-            session.texture =
-                Some(ctx.load_texture("remote-video", image, egui::TextureOptions::LINEAR))
-        }
+        Some(texture) => texture.set(image, options),
+        None => session.texture = Some(ctx.load_texture("remote-video", image, options)),
     }
 }
 
