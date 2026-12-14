@@ -1268,7 +1268,7 @@ impl App {
                     // 输入框与主按钮成组：宽度固定，不再随窗口拉伸。
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.addr_input)
-                            .hint_text("Mac 地址，如 192.168.1.10:40443")
+                            .hint_text("Mac 机器 IP，如 192.168.1.10")
                             .background_color(FIELD_BG)
                             .text_color(TEXT_MAIN)
                             .desired_width(320.0)
