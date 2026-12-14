@@ -126,7 +126,9 @@ pub enum NetEvent {
     /// 密码错误：不再自动重连，交回界面重新输入。
     AuthFailed(String),
     /// 文件操作真正开始执行（此前的排队状态由界面显示）。
-    FileStarted { id: u64 },
+    FileStarted {
+        id: u64,
+    },
     /// 文件操作结果：列目录成功。
     FileListing {
         id: u64,

@@ -143,7 +143,10 @@ async fn download(
     let part = part_path(dest);
     let meta = meta_path(dest);
     // 上次中断留下的 .part 可以续传；服务端不认识续传操作码时自动回退成完整下载。
-    let existing = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+    let existing = tokio::fs::metadata(&part)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
     if existing > 0 {
         match resume_download(conn, path, &part, &meta, existing, progress).await? {
             Resume::Done => return finish_download(dest, &part, &meta).await,
@@ -437,7 +440,8 @@ async fn download_tree(
 
 /// 递归收集本机目录里的文件：`(本地路径, 相对路径)`；跳过符号链接，避免成环。
 fn collect_local(dir: &Path, relative: &str, out: &mut Vec<(PathBuf, String)>) -> Result<()> {
-    for entry in std::fs::read_dir(dir).with_context(|| format!("读取 {} 失败", dir.display()))? {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("读取 {} 失败", dir.display()))?
+    {
         let entry = entry?;
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {

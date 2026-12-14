@@ -235,7 +235,10 @@ mod tests {
             sanitize_relative_path("sub\\dir\\a.txt").as_deref(),
             Some("sub/dir/a.txt")
         );
-        assert_eq!(sanitize_relative_path("  a.txt  ").as_deref(), Some("a.txt"));
+        assert_eq!(
+            sanitize_relative_path("  a.txt  ").as_deref(),
+            Some("a.txt")
+        );
     }
 
     #[test]
