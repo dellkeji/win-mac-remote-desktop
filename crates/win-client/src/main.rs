@@ -341,6 +341,8 @@ struct App {
     focus_addr: bool,
     /// 地址输入框是否有焦点（含回车失焦的那一帧）；用于避免和列表的 Enter 冲突。
     addr_focused: bool,
+    /// 文件面板当前占用的屏幕矩形：面板是盖在画面上的，指针在面板里时不该把键鼠转发给 Mac。
+    file_panel_rect: Option<egui::Rect>,
     /// 设备列表搜索词。
     search: String,
     /// 下一帧把焦点交给搜索框（Ctrl+F 触发）。
@@ -419,6 +421,7 @@ impl App {
             addr_input: String::new(),
             focus_addr: true,
             addr_focused: false,
+            file_panel_rect: None,
             search: String::new(),
             focus_search: false,
             dialog: None,
@@ -1941,7 +1944,7 @@ impl App {
     fn file_browser_window(&mut self, ctx: &egui::Context) {
         let open = self.file_browser.is_some();
         let mut close = false;
-        egui::SidePanel::right("file_browser")
+        let response = egui::SidePanel::right("file_browser")
             .resizable(true)
             .min_width(300.0)
             .default_width(360.0)
@@ -1953,6 +1956,12 @@ impl App {
             .show_animated(ctx, open, |ui| {
                 close = self.file_browser_ui(ui);
             });
+        // 面板在中央面板之后绘制，是盖在画面上的；记下它的矩形供输入映射排除。
+        self.file_panel_rect = if open {
+            response.map(|inner| inner.response.rect)
+        } else {
+            None
+        };
         if close {
             self.file_browser = None;
         }
@@ -2634,8 +2643,12 @@ impl App {
             }
         }
 
-        // 鼠标位置
-        let hover = ctx.input(|i| i.pointer.hover_pos());
+        // 鼠标位置：指针在文件面板里时不算——面板盖在画面上，否则滚轮/点击会漏给 Mac。
+        let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|pos| {
+            !self
+                .file_panel_rect
+                .is_some_and(|panel| panel.contains(*pos))
+        });
         let (w, h) = session.decoder.size();
         let mapped = hover.and_then(|pos| map_mouse(pos, rect, w, h));
         if let Some(mapped) = mapped {
