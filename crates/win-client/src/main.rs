@@ -1711,6 +1711,9 @@ impl App {
             }
         }
 
+        // 面板先占右侧：中央面板随后只会拿到剩余区域，画面矩形与面板不再重叠。
+        self.file_browser_window(ctx);
+
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
             .show(ctx, |ui| {
@@ -3288,8 +3291,8 @@ impl eframe::App for App {
             self.focus_search = true;
         }
         if self.net.is_some() {
+            // 文件面板在 session_ui 内部、中央面板之前绘制，保证画面让出面板占用的空间。
             self.session_ui(ctx);
-            self.file_browser_window(ctx);
             self.sync_clipboard();
             ctx.request_repaint();
         } else {

@@ -2,12 +2,13 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [0.2.3] - 2026-12-14
+## [0.2.4] - 2026-12-15
 
 ### 修复
 
 - 文件面板打开时，在面板里滚动/点击/移动鼠标会漏给 Mac（面板是盖在画面上的，之前指针仍算在画面矩形内）。
-  现在指针位于面板范围时不转发任何键鼠事件；面板内的滚动只作用于面板自身。
+  面板现在改为**先占右侧空间**，画面只使用剩余区域，两者不再重叠；同时保留“指针在面板内不转发”作为第二道保险。
+  实测：点选文件后在面板里上下滚动，Mac 侧不再收到滚轮与指针移动。
 
 ## [0.2.2] - 2026-12-14
 
@@ -87,6 +88,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.2.4]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.4
 [0.2.3]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.3
 [0.2.2]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.2
 [0.2.1]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.1
