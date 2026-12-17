@@ -206,6 +206,10 @@ struct SessionView {
     stats: Stats,
     /// 纹理用最近邻（放大或 1:1 时更锐利）；缩小时用线性。
     use_nearest: bool,
+    /// 同位置点击的延迟按下（先补发移动，等一会儿再发按下）。
+    pending_press: Option<(Instant, usize)>,
+    /// 每个按键最后一次发出“按下”的时刻：保证按下和松开之间至少隔一小会儿。
+    press_sent_at: [Option<Instant>; 3],
 }
 
 struct Stats {
@@ -246,6 +250,8 @@ impl Default for SessionView {
             errors: 0,
             request_keyframe_at: None,
             use_nearest: false,
+            pending_press: None,
+            press_sent_at: [None; 3],
             stats: Stats::default(),
         }
     }
@@ -2654,9 +2660,11 @@ impl App {
         });
         let (w, h) = session.decoder.size();
         let mapped = hover.and_then(|pos| map_mouse(pos, rect, w, h));
+        let mut moved_now = false;
         if let Some(mapped) = mapped {
             if session.last_mouse != Some(mapped) {
                 session.last_mouse = Some(mapped);
+                moved_now = true;
                 net.send_input(
                     &mut session.sent,
                     InputEvent::MouseMove {
@@ -2667,6 +2675,24 @@ impl App {
             }
         } else {
             session.last_mouse = None;
+        }
+
+        // 同位置点击：先补发一次移动，隔约 120ms 再按下。
+        // Mac 侧“点按墙纸以显示桌面”的二次点击只有在“移动→按下”有间隔时才会把窗口收回来。
+        if let Some((at, index)) = session.pending_press {
+            if Instant::now() >= at {
+                session.pending_press = None;
+                if let Some(button) = net::mouse_button(index) {
+                    net.send_input(
+                        &mut session.sent,
+                        InputEvent::MouseButton {
+                            button,
+                            pressed: true,
+                        },
+                    );
+                    session.press_sent_at[index] = Some(Instant::now());
+                }
+            }
         }
 
         // 鼠标按键
@@ -2686,26 +2712,44 @@ impl App {
             }
             let pressed_before = session.sent.holds_button(index);
             if pressed_before && !buttons[index] {
-                if let Some(button) = net::mouse_button(index) {
-                    let event = InputEvent::MouseButton {
-                        button,
-                        pressed: false,
-                    };
-                    net.send_input(&mut session.sent, event);
+                // 按下刚发出去不足 60ms 时先不发松开：延迟按下后用户可能已经松手，
+                // 同一帧里连发按下+松开，Mac 会当成没点。
+                let too_soon = session.press_sent_at[index]
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(60));
+                if !too_soon {
+                    if let Some(button) = net::mouse_button(index) {
+                        let event = InputEvent::MouseButton {
+                            button,
+                            pressed: false,
+                        };
+                        net.send_input(&mut session.sent, event);
+                    }
+                    session.sent.clear_button(index);
+                    session.press_sent_at[index] = None;
                 }
-                session.sent.clear_button(index);
             } else if !pressed_before
                 && buttons[index]
                 && mapped.is_some()
                 && !session.physical_buttons[index]
                 && !session.blocked_buttons[index]
+                && session.pending_press.is_none()
             {
-                if let Some(button) = net::mouse_button(index) {
-                    let event = InputEvent::MouseButton {
-                        button,
-                        pressed: true,
-                    };
-                    net.send_input(&mut session.sent, event);
+                if let (Some(button), Some(pos)) = (net::mouse_button(index), mapped) {
+                    if moved_now {
+                        let event = InputEvent::MouseButton {
+                            button,
+                            pressed: true,
+                        };
+                        net.send_input(&mut session.sent, event);
+                        session.press_sent_at[index] = Some(Instant::now());
+                    } else {
+                        net.send_input(
+                            &mut session.sent,
+                            InputEvent::MouseMove { x: pos.0, y: pos.1 },
+                        );
+                        session.pending_press =
+                            Some((Instant::now() + Duration::from_millis(120), index));
+                    }
                 }
             }
         }
