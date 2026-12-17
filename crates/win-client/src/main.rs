@@ -2677,10 +2677,11 @@ impl App {
             session.last_mouse = None;
         }
 
-        // 同位置点击：先补发一次移动，隔约 120ms 再按下。
-        // Mac 侧“点按墙纸以显示桌面”的二次点击只有在“移动→按下”有间隔时才会把窗口收回来。
+        // 点击：先确保有一次移动，隔约 30ms 再按下。
+        // Mac 侧“点按墙纸以显示桌面”的点击只在“移动→按下”有间隔时才认（实测 10ms 即可，0ms 不认）。
         if let Some((at, index)) = session.pending_press {
-            if Instant::now() >= at {
+            // 到点就按；期间若指针动了（说明是拖窗口/滚动条），立刻按，避免按在错位的位置。
+            if moved_now || Instant::now() >= at {
                 session.pending_press = None;
                 if let Some(button) = net::mouse_button(index) {
                     net.send_input(
@@ -2734,22 +2735,17 @@ impl App {
                 && !session.blocked_buttons[index]
                 && session.pending_press.is_none()
             {
-                if let (Some(button), Some(pos)) = (net::mouse_button(index), mapped) {
-                    if moved_now {
-                        let event = InputEvent::MouseButton {
-                            button,
-                            pressed: true,
-                        };
-                        net.send_input(&mut session.sent, event);
-                        session.press_sent_at[index] = Some(Instant::now());
-                    } else {
+                if let (Some(_button), Some(pos)) = (net::mouse_button(index), mapped) {
+                    // 先确保有一次移动，再隔 30ms 按下：Mac 对“移动和按下同一时刻”的点击不认
+                    // （表现为点桌面藏起窗口后，再点同位置窗口收不回来）。
+                    if !moved_now {
                         net.send_input(
                             &mut session.sent,
                             InputEvent::MouseMove { x: pos.0, y: pos.1 },
                         );
-                        session.pending_press =
-                            Some((Instant::now() + Duration::from_millis(120), index));
                     }
+                    session.pending_press =
+                        Some((Instant::now() + Duration::from_millis(30), index));
                 }
             }
         }
