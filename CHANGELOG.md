@@ -2,6 +2,13 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 变更
+
+- 13 台 Mac 关闭系统的「点按墙纸以显示桌面」（`EnableStandardClickToShowDesktop = false`）：
+  之前点一下远程桌面，所有打开的窗口会被系统藏起来，看起来像“应用不见了”。
+
 ## [0.2.4] - 2026-12-15
 
 ### 修复
