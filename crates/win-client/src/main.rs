@@ -1735,6 +1735,11 @@ impl App {
                             // 1:1 实际像素：最近邻、不缩放，放进可滚动区域。
                             session.use_nearest = true;
                             let avail = ui.available_size();
+                            // 实际像素下滚轮发给 Mac（滚应用内容），不能再让 ScrollArea 跟着滚视图，
+                            // 否则滚应用时整个画面/后面的桌面也在动。视图用滚动条拖动来滚。
+                            ui.ctx().input_mut(|i| {
+                                i.smooth_scroll_delta = egui::Vec2::ZERO;
+                            });
                             egui::ScrollArea::both()
                                 .id_salt("actual_pixels")
                                 // 拖动画面（拖 Mac 窗口标题栏等）时不能把视图一起拖走。

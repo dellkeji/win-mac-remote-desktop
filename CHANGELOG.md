@@ -2,6 +2,14 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.9] - 2026-12-17
+
+### 修复
+
+- 「实际像素」模式下在 Mac 应用里滚动时，客户端视图（画面/后面的桌面）也跟着滚：
+  滚轮同时被界面滚动区域和发给 Mac 的通道消费。现在实际像素模式下滚轮只发给 Mac，
+  客户端视图用拖动滚动条移动。
+
 ## [0.2.8] - 2026-12-17
 
 ### 修复
@@ -134,6 +142,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.2.9]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.9
 [0.2.8]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.8
 [0.2.7]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.7
 [0.2.6]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.6
