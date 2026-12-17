@@ -1640,13 +1640,15 @@ impl App {
                             quality_changed = true;
                         }
                         let pixel_label = if self.actual_pixels {
-                            "适应窗口"
+                            "模式：实际像素"
                         } else {
-                            "实际像素"
+                            "模式：适应窗口"
                         };
                         if ui
                             .add(secondary_button(pixel_label))
-                            .on_hover_text("实际像素：1:1 不缩放，小字最清晰，可滚动查看")
+                            .on_hover_text(
+                                "点一下切换：实际像素 1:1 不缩放（可滚动）/ 适应窗口等比缩放",
+                            )
                             .clicked()
                         {
                             self.actual_pixels = !self.actual_pixels;
@@ -1735,6 +1737,8 @@ impl App {
                             let avail = ui.available_size();
                             egui::ScrollArea::both()
                                 .id_salt("actual_pixels")
+                                // 拖动画面（拖 Mac 窗口标题栏等）时不能把视图一起拖走。
+                                .drag_to_scroll(false)
                                 .auto_shrink([false, false])
                                 .max_width(avail.x)
                                 .max_height(avail.y)
