@@ -2,7 +2,16 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.3.1] - 2026-12-18
+
+### 新增
+
+- **版本号对齐与不一致提示**：工作区版本统一为 `0.3.1`（此前一直是 `0.1.0`，与发版号脱节，Mac 端 Welcome 里回报的 `agent_version` 也不对）。
+  - 客户端读取 `Welcome.agent_version`；与本机版本不一致时顶栏显示琥珀色胶囊「Mac 端 vX.Y.Z」（悬停说明，点击可走「更新 Mac 端」）
+  - 「更多」菜单顶部常显「客户端 vX · Mac 端 vY」；「详细信息」浮层显示「客户端 / Mac 端 / 协议」版本行
+  - 客户端 Hello 的 `client_name` 带上版本（`win-client/0.3.1`，不改协议格式）；Mac 端日志打印自身版本与对端 Hello
+  - 客户端 `--version`、Mac 端 `remote-agent --version` 可查版本与协议号
+  - `scripts/build.sh` 构建前校验 `Cargo.toml` 版本 = CHANGELOG 最新版本，防止再脱节
 
 ### 变更
 
@@ -208,6 +217,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.3.1]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.1
 [0.3.0]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.0
 [0.2.12]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.12
 [0.2.11]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.11

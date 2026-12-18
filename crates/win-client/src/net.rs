@@ -112,6 +112,8 @@ pub enum NetEvent {
     Connecting,
     Connected {
         generation: u64,
+        /// Mac 端在 Welcome 里回报的 agent 版本（与客户端同为工作区版本号）。
+        agent_version: String,
     },
     Status {
         generation: u64,
@@ -406,7 +408,8 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                     supports_444: false,
                     request_width: 1920,
                     request_height: 1080,
-                    client_name: "win-client".to_owned(),
+                    // 沿用既有字段带上客户端版本（不改协议线格式）：Mac 端日志能直接看出对端版本。
+                    client_name: format!("win-client/{}", env!("CARGO_PKG_VERSION")),
                     username: spec.username.clone(),
                     password: spec.password.clone(),
                 }))
@@ -487,7 +490,10 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                 } else {
                     io.state.status.store(status.to_wire(), Ordering::Release);
                     io.state.generation.store(generation, Ordering::Release);
-                    let _ = io.events.send(NetEvent::Connected { generation });
+                    let _ = io.events.send(NetEvent::Connected {
+                        generation,
+                        agent_version: welcome.agent_version.clone(),
+                    });
                     // 把 Welcome 里带的状态立即同步一次：客户端据此判断权限，
                     // 不能默认显示「正常」。
                     let _ = io.events.send(NetEvent::Status { generation, status });

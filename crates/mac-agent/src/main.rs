@@ -581,10 +581,26 @@ fn read_authorized_clients(dir: &PathBuf) -> Result<Vec<transport::Fingerprint>>
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args()
+        .skip(1)
+        .any(|a| a == "--version" || a == "-V")
+    {
+        println!(
+            "WinMacRemoteAgent {}（协议 v{}）",
+            env!("CARGO_PKG_VERSION"),
+            PROTOCOL_VERSION
+        );
+        return Ok(());
+    }
     let options = Options::parse()?;
     std::fs::create_dir_all(&options.dir)?;
 
     let identity = Identity::load_or_create(&options.dir)?;
+    eprintln!(
+        "版本：v{}（协议 v{}）",
+        env!("CARGO_PKG_VERSION"),
+        PROTOCOL_VERSION
+    );
     eprintln!("agent 指纹：{}", identity.fingerprint());
     eprintln!("配置目录：{}", options.dir.display());
 
@@ -659,7 +675,10 @@ async fn handle_session(
         Message::Hello(hello) => hello,
         other => bail!("期望 Hello，收到 {other:?}"),
     };
-    eprintln!("[session] 收到 Hello 版本 {}", hello.protocol_version);
+    eprintln!(
+        "[session] 收到 Hello：协议 v{}，客户端 {}",
+        hello.protocol_version, hello.client_name
+    );
     let preset = ModifierPreset::from_wire(hello.preset).unwrap_or_default();
     let cached = helper.frames.borrow().clone();
     let (width, height) = cached

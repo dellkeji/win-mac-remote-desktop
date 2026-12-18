@@ -51,6 +51,7 @@ struct Cli {
     display: u8,
     print: bool,
     init: bool,
+    version: bool,
 }
 
 impl Cli {
@@ -61,6 +62,7 @@ impl Cli {
             match argument.as_str() {
                 "--print" => cli.print = true,
                 "--init-mac" => cli.init = true,
+                "--version" | "-V" => cli.version = true,
                 "--addr" => cli.addr = Some(args.next().context("--addr 缺少参数")?),
                 "--expect" => cli.expect = Some(args.next().context("--expect 缺少参数")?),
                 "--password" => cli.password = Some(args.next().context("--password 缺少参数")?),
@@ -314,6 +316,8 @@ struct NetHandles {
     status: Option<StatusReport>,
     detail: String,
     host_addr: String,
+    /// Welcome 里回报的 Mac 端版本（未连接时为 None）。
+    agent_version: Option<String>,
 }
 
 impl NetHandles {
@@ -768,6 +772,7 @@ impl App {
             status: None,
             detail: "正在连接".to_owned(),
             host_addr: addr,
+            agent_version: None,
         });
         self.session = Some(SessionView::default());
     }
@@ -963,8 +968,12 @@ impl App {
         while let Ok(event) = net.events.try_recv() {
             match event {
                 NetEvent::Connecting => net.detail = "正在连接".to_owned(),
-                NetEvent::Connected { generation, .. } => {
+                NetEvent::Connected {
+                    generation,
+                    agent_version,
+                } => {
                     net.generation = generation;
+                    net.agent_version = Some(agent_version);
                     net.detail = "已连接".to_owned();
                     net.status = Some(StatusReport::Ok);
                     if let Some(session) = self.session.as_mut() {
@@ -1002,6 +1011,7 @@ impl App {
                     }
                     net.generation = 0;
                     net.status = None;
+                    net.agent_version = None;
                     net.detail = reason;
                 }
                 NetEvent::Clipboard { generation, text } => {
@@ -1670,6 +1680,7 @@ impl App {
         let status = net.status;
         let detail = net.detail.clone();
         let addr = net.host_addr.clone();
+        let agent_version = net.agent_version.clone();
         let restarting = self.restart_rx.is_some();
         let has_bundle = self.agent_bundle().is_some();
         let mut reinit = false;
@@ -1702,6 +1713,20 @@ impl App {
                         &detail
                     };
                     status_pill(ui, text, connected && status == Some(StatusReport::Ok));
+                    if connected {
+                        let client = env!("CARGO_PKG_VERSION");
+                        if let Some(agent) = agent_version.as_deref() {
+                            if agent_version_mismatch(client, Some(agent)) {
+                                let response = version_notice(ui, &format!("Mac 端 v{agent}"))
+                                    .on_hover_text(format!(
+                                        "Mac 端 v{agent} 与本机客户端 v{client} 不一致，建议在「更多 → 更新 Mac 端」更新"
+                                    ));
+                                if response.clicked() && has_bundle {
+                                    self.confirm_update = true;
+                                }
+                            }
+                        }
+                    }
                     if restarting {
                         ui.label(
                             egui::RichText::new("正在重启 Mac 服务…")
@@ -1806,6 +1831,14 @@ impl App {
                         egui::menu::menu_custom_button(ui, dropdown_button("更多"), |ui| {
                             style_wide_menu(ui, COMMAND_MENU_WIDTH);
                             let w = COMMAND_MENU_WIDTH;
+                            let client = env!("CARGO_PKG_VERSION");
+                            let info = match (connected, agent_version.as_deref()) {
+                                (true, Some(agent)) => {
+                                    format!("客户端 v{client} · Mac 端 v{agent}")
+                                }
+                                _ => format!("客户端 v{client}"),
+                            };
+                            menu_caption(ui, &info);
                             if menu_check_item(ui, w, "诊断", "", false).clicked() {
                                 log_line("点击：诊断");
                                 diagnose = true;
@@ -1959,6 +1992,7 @@ impl App {
                             &detail,
                             status,
                             (self.audio_chunks, self.audio_peak),
+                            agent_version.as_deref(),
                         )
                     }) {
                         // 放在左下角：右上角是 Mac 菜单栏图标区，不能遮挡。
@@ -3336,6 +3370,7 @@ fn stats_lines(
     detail: &str,
     status: Option<StatusReport>,
     audio: (u64, u32),
+    agent_version: Option<&str>,
 ) -> Vec<String> {
     vec![
         format!("连接：{detail}"),
@@ -3354,6 +3389,12 @@ fn stats_lines(
             session.errors
         ),
         format!("音频 {} 块  峰值 {}/32768", audio.0, audio.1),
+        format!(
+            "客户端 v{}  Mac 端 v{}  协议 v{}",
+            env!("CARGO_PKG_VERSION"),
+            agent_version.unwrap_or("—"),
+            proto::PROTOCOL_VERSION
+        ),
         "Ctrl+Alt+Q 退出 / S 统计".to_owned(),
     ]
 }
@@ -4142,6 +4183,31 @@ fn status_pill(ui: &mut egui::Ui, text: &str, ok: bool) {
         });
 }
 
+/// Mac 端版本是否与客户端不一致（未连上 / 未知时不算不一致）。
+fn agent_version_mismatch(client: &str, agent: Option<&str>) -> bool {
+    agent.is_some_and(|version| version != client)
+}
+
+/// 版本不一致提示胶囊：琥珀色文字 + 浅底，可点击（去更新 Mac 端）。
+fn version_notice(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let fg = egui::Color32::from_rgb(146, 90, 16);
+    let bg = egui::Color32::from_rgb(255, 242, 224);
+    let bg_hover = egui::Color32::from_rgb(252, 232, 204);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), egui::FontId::proportional(12.0), fg);
+    let size = egui::vec2(galley.size().x + 16.0, 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if response.hovered() { bg_hover } else { bg };
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::same(11), fill);
+        let pos = egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0);
+        painter.galley(pos, galley, fg);
+    }
+    response
+}
+
 /// 自绘的关闭叉号。用线条画而不是字符，避免字体缺字形显示成方框。
 fn close_cross(ui: &mut egui::Ui, size: f32) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
@@ -4254,6 +4320,14 @@ pub fn log_line(message: &str) {
 fn main() -> Result<()> {
     attach_parent_console();
     let cli = Cli::parse()?;
+    if cli.version {
+        println!(
+            "WinMacRemote 客户端 v{}（协议 v{}）",
+            env!("CARGO_PKG_VERSION"),
+            proto::PROTOCOL_VERSION
+        );
+        return Ok(());
+    }
     let identity = Identity::load_or_create(&hosts::config_dir())?;
     if cli.print {
         println!("{}", identity.fingerprint());
@@ -4316,6 +4390,14 @@ mod tests {
         assert_eq!(wheel_delta(egui::vec2(3.0, 5.0), true), (3, 5));
         assert_eq!(wheel_delta(egui::vec2(0.0, -2.0), true), (0, -2));
         assert_eq!(wheel_delta(egui::vec2(0.0, -2.0), false), (0, 2));
+    }
+
+    #[test]
+    fn version_mismatch_detected() {
+        assert!(!agent_version_mismatch("0.3.1", None));
+        assert!(!agent_version_mismatch("0.3.1", Some("0.3.1")));
+        assert!(agent_version_mismatch("0.3.1", Some("0.3.0")));
+        assert!(agent_version_mismatch("0.3.1", Some("0.1.0")));
     }
 
     #[test]

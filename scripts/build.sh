@@ -25,6 +25,13 @@ fail() {
   exit 1
 }
 
+# 版本号单一来源：Cargo 工作区版本必须等于 CHANGELOG 最新版本号。
+# 握手 Welcome 里回报的 agent_version 取的就是 Cargo 版本；不同步会让「版本不一致」提示和发版号对不上。
+cargo_version="$(sed -n 's/^version = "\([0-9][^"]*\)"/\1/p' Cargo.toml | head -1)"
+changelog_version="$(grep -m1 -E '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md | sed -E 's/^## \[([^]]+)\].*/\1/')"
+[[ -n "$cargo_version" && "$cargo_version" == "$changelog_version" ]] \
+  || fail "版本不一致：Cargo.toml=$cargo_version，CHANGELOG 最新=$changelog_version；请同步后再构建"
+
 # 发布产物不携带构建机的用户目录：把 cargo 缓存路径重映射成通用前缀。
 # （panic 信息里的 file!() 会带绝对路径，不处理会泄露构建机用户名。）
 remap_flags() {
