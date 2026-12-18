@@ -1537,82 +1537,129 @@ impl App {
                 });
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let mut connect_selected = false;
-            if let Some(host) = self.selected.and_then(|index| self.book.hosts.get(index)) {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(56.0);
-                    egui::Frame::NONE
-                        .fill(CARD_BG)
-                        .corner_radius(12)
-                        .stroke(egui::Stroke::new(1.0_f32, BORDER))
-                        .inner_margin(egui::Margin::same(22))
-                        .show(ui, |ui| {
-                            ui.set_width(360.0);
-                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                ui.label(
-                                    egui::RichText::new(host.label())
-                                        .size(17.0)
-                                        .strong()
-                                        .color(TEXT_MAIN),
-                                );
-                                ui.add_space(12.0);
-                                detail_line(ui, "地址", &host.display_addr());
-                                detail_line(
-                                    ui,
-                                    "用户名",
-                                    if host.username.trim().is_empty() {
-                                        "—"
-                                    } else {
-                                        host.username.trim()
-                                    },
-                                );
-                                detail_line(
-                                    ui,
-                                    "状态",
-                                    if host.initialized {
-                                        "已初始化"
-                                    } else {
-                                        "首次连接前会用 SSH 初始化"
-                                    },
-                                );
-                                ui.add_space(16.0);
-                                let row_w = ui.available_width();
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(row_w, 32.0),
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.add(primary_button("连接")).clicked() {
-                                            connect_selected = true;
-                                        }
-                                    },
-                                );
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(PAGE_BG))
+            .show(ctx, |ui| {
+                paint_dot_grid(ui);
+                let mut connect_selected = false;
+                let avail_h = ui.available_height();
+                if let Some(host) = self.selected.and_then(|index| self.book.hosts.get(index)) {
+                    // 详情卡 + 小贴士整体垂直居中，不留大片空白在下面。
+                    let top = ((avail_h - 370.0) * 0.5).max(28.0);
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(top);
+                        egui::Frame::NONE
+                            .fill(CARD_BG)
+                            .corner_radius(12)
+                            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                            .inner_margin(egui::Margin::same(22))
+                            .show(ui, |ui| {
+                                ui.set_width(380.0);
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    ui.label(
+                                        egui::RichText::new(host.label())
+                                            .size(17.0)
+                                            .strong()
+                                            .color(TEXT_MAIN),
+                                    );
+                                    ui.add_space(12.0);
+                                    detail_line(ui, "地址", &host.display_addr());
+                                    detail_line(
+                                        ui,
+                                        "用户名",
+                                        if host.username.trim().is_empty() {
+                                            "—"
+                                        } else {
+                                            host.username.trim()
+                                        },
+                                    );
+                                    detail_line(
+                                        ui,
+                                        "状态",
+                                        if host.initialized {
+                                            "已初始化"
+                                        } else {
+                                            "首次连接前会用 SSH 初始化"
+                                        },
+                                    );
+                                    ui.add_space(16.0);
+                                    let row_w = ui.available_width();
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(row_w, 32.0),
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.add(primary_button("连接")).clicked() {
+                                                connect_selected = true;
+                                            }
+                                        },
+                                    );
+                                });
                             });
-                        });
-                });
-                if connect_selected {
-                    if let Some(index) = self.selected {
-                        self.start_host(index);
+                        ui.add_space(18.0);
+                        egui::Frame::NONE
+                            .fill(CARD_BG)
+                            .corner_radius(12)
+                            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                            .inner_margin(egui::Margin::same(22))
+                            .show(ui, |ui| {
+                                ui.set_width(380.0);
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    ui.label(
+                                        egui::RichText::new("小贴士").size(12.0).color(TEXT_WEAK),
+                                    );
+                                    ui.add_space(10.0);
+                                    tip_row(ui, "Ctrl+Alt+Q", "退出远程会话");
+                                    tip_row(ui, "Ctrl+Alt+S", "显示 / 隐藏统计");
+                                    tip_row(
+                                        ui,
+                                        "",
+                                        "顶栏「文件」可传文件，也可以把文件直接拖进远程画面。",
+                                    );
+                                });
+                            });
+                    });
+                    if connect_selected {
+                        if let Some(index) = self.selected {
+                            self.start_host(index);
+                        }
                     }
+                } else {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(((avail_h - 190.0) * 0.5).max(40.0));
+                        ui.label(
+                            egui::RichText::new("选择一台 Mac")
+                                .size(17.0)
+                                .strong()
+                                .color(TEXT_MAIN),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("从左侧选一台设备，或在上方输入地址后回车连接。")
+                                .size(13.0)
+                                .color(TEXT_WEAK),
+                        );
+                        ui.add_space(30.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(430.0, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new("连接前确认")
+                                        .size(12.0)
+                                        .color(TEXT_WEAK),
+                                );
+                                ui.add_space(8.0);
+                                note_line(ui, "Mac 已开机，和这台电脑在同一网络");
+                                note_line(ui, "Mac 已开启「系统设置 → 通用 → 共享 → 远程登录」");
+                                note_line(
+                                    ui,
+                                    "首次连接时，在 Mac 上允许「屏幕录制」与「辅助功能」",
+                                );
+                            },
+                        );
+                    });
                 }
-            } else {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(120.0);
-                    ui.label(
-                        egui::RichText::new("选择一台 Mac")
-                            .size(17.0)
-                            .strong()
-                            .color(TEXT_MAIN),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("从左侧选一台设备，或在上方输入地址后回车连接。")
-                            .size(13.0)
-                            .color(TEXT_WEAK),
-                    );
-                });
-            }
-        });
+            });
     }
 
     fn session_ui(&mut self, ctx: &egui::Context) {
@@ -3111,7 +3158,16 @@ fn file_row(
 /// 设备列表条目：名称 + 副行（用户/地址），选中时浅蓝底与强调色文字。
 fn host_row(ui: &mut egui::Ui, host: &hosts::Host, selected: bool) -> egui::Response {
     let width = ui.available_width();
-    let height = 52.0;
+    let addr = host.display_addr();
+    let title = host.label();
+    let sub = if title == addr {
+        String::new()
+    } else if host.username.trim().is_empty() {
+        addr
+    } else {
+        format!("{addr} · 用户 {}", host.username.trim())
+    };
+    let height = if sub.is_empty() { 44.0 } else { 52.0 };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let fill = if selected {
@@ -3126,20 +3182,7 @@ fn host_row(ui: &mut egui::Ui, host: &hosts::Host, selected: bool) -> egui::Resp
             painter.rect_filled(rect, egui::CornerRadius::same(8), fill);
         }
 
-        // 主行是名称（没填名称时就是地址）；副行只在有信息时出现，避免 IP 重复两遍。
-        let addr = host.display_addr();
-        let title = host.label();
-        let sub = if title == addr {
-            if host.username.trim().is_empty() {
-                String::new()
-            } else {
-                format!("用户 {}", host.username.trim())
-            }
-        } else if host.username.trim().is_empty() {
-            addr.clone()
-        } else {
-            format!("{addr} · 用户 {}", host.username.trim())
-        };
+        // IP 命名的设备只有一行标题；有自定义名称时副行显示地址与用户。
         let text_x = rect.left() + 14.0;
         let title_color = if selected { ACCENT } else { TEXT_MAIN };
         let title_y = if sub.is_empty() {
@@ -3165,6 +3208,58 @@ fn host_row(ui: &mut egui::Ui, host: &hosts::Host, selected: bool) -> egui::Resp
         }
     }
     response
+}
+
+/// 中央区底纹：很淡的点阵，让留白看着是有意设计的而不是没内容。
+fn paint_dot_grid(ui: &egui::Ui) {
+    let rect = ui.max_rect();
+    let painter = ui.painter();
+    let dot = egui::Color32::from_rgba_unmultiplied(124, 136, 156, 28);
+    let step = 26.0;
+    let mut y = rect.top() + 13.0;
+    while y < rect.bottom() {
+        let mut x = rect.left() + 13.0;
+        while x < rect.right() {
+            painter.circle_filled(egui::pos2(x, y), 1.1, dot);
+            x += step;
+        }
+        y += step;
+    }
+}
+
+/// 小贴士行：左边可选键帽（浅底圆角），右边说明文字。
+fn tip_row(ui: &mut egui::Ui, keys: &str, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if !keys.is_empty() {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgb(238, 241, 246))
+                .corner_radius(egui::CornerRadius::same(5))
+                .inner_margin(egui::Margin::symmetric(7, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(keys)
+                            .monospace()
+                            .size(11.5)
+                            .color(TEXT_MAIN),
+                    );
+                });
+        }
+        ui.label(egui::RichText::new(text).size(12.5).color(TEXT_WEAK));
+    });
+    ui.add_space(7.0);
+}
+
+/// 空态里的提示行：小圆点 + 文字。
+fn note_line(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(rect.center(), 2.0, egui::Color32::from_rgb(150, 160, 176));
+        ui.label(egui::RichText::new(text).size(12.5).color(TEXT_WEAK));
+    });
+    ui.add_space(6.0);
 }
 
 /// 详情卡里的一行：左侧弱色标签固定宽，右侧值左对齐。
