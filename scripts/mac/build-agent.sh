@@ -194,32 +194,26 @@ swiftc -O -parse-as-library \
   -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox \
   -framework CoreMedia -framework CoreVideo -framework CoreGraphics
 
-# 同时带上 x86_64 切片（Intel Mac 也能跑）：Swift 助手与 Rust 主进程都做 universal。
-# 需要 ~/.rustup 里装了 x86_64-apple-darwin 目标（rustup target add x86_64-apple-darwin）；
-# 没装时只产出本机架构并给出提示。
-HAVE_X86=false
+# 统一产出 universal 包（arm64 + x86_64）：Swift 助手与 Rust 主进程都做 fat 二进制。
+# 缺 x86_64 标准库时直接失败，避免无意中产出只有 arm64 的包（Intel Mac 会起不来）。
 X86_LIBDIR="$("$HOME/.cargo/bin/rustc" --print target-libdir --target x86_64-apple-darwin 2>/dev/null || true)"
-if [[ -n "$X86_LIBDIR" && -d "$X86_LIBDIR" ]]; then
-  HAVE_X86=true
+if [[ -z "$X86_LIBDIR" || ! -d "$X86_LIBDIR" ]]; then
+  fail "缺少 x86_64-apple-darwin 标准库，无法产出 universal 包。请先运行：rustup target add x86_64-apple-darwin"
 fi
-if [[ "$HAVE_X86" == true ]]; then
-  echo "==> 编译采集编码助手（x86_64）"
-  clang -c -fobjc-arc -fmodules -O2 -arch x86_64 -mmacosx-version-min=14.0 \
-    "$ROOT/spikes/virtual-display/VirtualDisplay.m" \
-    -o "$WORK/VirtualDisplay-x86_64.o"
-  swiftc -O -parse-as-library -target x86_64-apple-macos14.0 \
-    -import-objc-header "$ROOT/spikes/virtual-display/VirtualDisplay.h" \
-    "$ROOT/spikes/mac-helper/RemoteAgentHelper.swift" \
-    "$WORK/VirtualDisplay-x86_64.o" \
-    -o "$WORK/remote-agent-helper-x86_64" \
-    -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox \
-    -framework CoreMedia -framework CoreVideo -framework CoreGraphics
-  lipo -create "$STAGE_APP/Contents/MacOS/remote-agent-helper" \
-    "$WORK/remote-agent-helper-x86_64" \
-    -output "$STAGE_APP/Contents/MacOS/remote-agent-helper"
-else
-  echo "提示：未安装 x86_64-apple-darwin Rust 目标，只构建本机架构（Intel Mac 上无法运行）" >&2
-fi
+echo "==> 编译采集编码助手（x86_64）"
+clang -c -fobjc-arc -fmodules -O2 -arch x86_64 -mmacosx-version-min=14.0 \
+  "$ROOT/spikes/virtual-display/VirtualDisplay.m" \
+  -o "$WORK/VirtualDisplay-x86_64.o"
+swiftc -O -parse-as-library -target x86_64-apple-macos14.0 \
+  -import-objc-header "$ROOT/spikes/virtual-display/VirtualDisplay.h" \
+  "$ROOT/spikes/mac-helper/RemoteAgentHelper.swift" \
+  "$WORK/VirtualDisplay-x86_64.o" \
+  -o "$WORK/remote-agent-helper-x86_64" \
+  -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox \
+  -framework CoreMedia -framework CoreVideo -framework CoreGraphics
+lipo -create "$STAGE_APP/Contents/MacOS/remote-agent-helper" \
+  "$WORK/remote-agent-helper-x86_64" \
+  -output "$STAGE_APP/Contents/MacOS/remote-agent-helper"
 
 cat > "$STAGE_APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -242,14 +236,10 @@ cd "$ROOT"
 # 发布产物不携带构建机的用户目录：panic 信息里的 file!() 会带绝对路径。
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rustup --remap-path-prefix=$ROOT=/src"
 cargo build --release -p mac-agent
-if [[ "$HAVE_X86" == true ]]; then
-  cargo build --release -p mac-agent --target x86_64-apple-darwin
-  lipo -create "$ROOT/target/release/remote-agent" \
-    "$ROOT/target/x86_64-apple-darwin/release/remote-agent" \
-    -output "$STAGE_APP/Contents/MacOS/remote-agent"
-else
-  cp "$ROOT/target/release/remote-agent" "$STAGE_APP/Contents/MacOS/remote-agent"
-fi
+cargo build --release -p mac-agent --target x86_64-apple-darwin
+lipo -create "$ROOT/target/release/remote-agent" \
+  "$ROOT/target/x86_64-apple-darwin/release/remote-agent" \
+  -output "$STAGE_APP/Contents/MacOS/remote-agent"
 
 echo "==> 签名独立 stage 整包"
 codesign --force --deep --sign "$IDENTITY" --identifier "$BUNDLE_ID" "$STAGE_APP" \
