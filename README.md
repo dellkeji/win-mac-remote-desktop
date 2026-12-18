@@ -138,7 +138,8 @@ bash scripts/mac/install.sh
 前提只有两条：目标 Mac 开启「远程登录」；首次仍需在该机批准一次录屏与辅助功能权限。
 
 > 全部机器共用同一份签名包（TCC 授权按 bundle id + 签名证书绑定）。
-> 该包为 arm64，Intel Mac 需要在 Intel 上单独构建。
+> 构建脚本产出 **universal** 包（arm64 + x86_64），Apple Silicon 与 Intel Mac 用同一份。
+> 构建机需装 x86_64 目标：`rustup target add x86_64-apple-darwin`（没有该目标时只产出本机架构并提示）。
 
 随后在“系统设置 → 隐私与安全性”里为 **WinMacRemoteAgent** 授予**屏幕与系统音频录制**和**辅助功能**。
 辅助功能没授权时，画面能看但键鼠不会生效，客户端 HUD 会显示 `MISSING ACCESSIBILITY PERMISSION`。

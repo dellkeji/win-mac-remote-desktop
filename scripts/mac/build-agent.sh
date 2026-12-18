@@ -27,7 +27,7 @@ signing_fail() {
 # rustup 默认只把 cargo 装进 ~/.cargo/bin，登录终端和 SSH 的默认 PATH 都不含它；
 # 放在编译前检查，别等 Swift 编译完才发现缺工具。
 export PATH="$HOME/.cargo/bin:$PATH"
-for tool in cargo swiftc clang codesign ditto security openssl; do
+for tool in cargo swiftc clang lipo codesign ditto security openssl; do
   command -v "$tool" >/dev/null 2>&1 \
     || fail "找不到 $tool。cargo 需要 rustup 安装（~/.cargo/bin），其余需要 Xcode 命令行工具（xcode-select --install）"
 done
@@ -185,7 +185,7 @@ clang -c -fobjc-arc -fmodules -O2 \
   "$ROOT/spikes/virtual-display/VirtualDisplay.m" \
   -o "$WORK/VirtualDisplay.o"
 
-echo "==> 编译采集编码助手"
+echo "==> 编译采集编码助手（arm64）"
 swiftc -O -parse-as-library \
   -import-objc-header "$ROOT/spikes/virtual-display/VirtualDisplay.h" \
   "$ROOT/spikes/mac-helper/RemoteAgentHelper.swift" \
@@ -193,6 +193,33 @@ swiftc -O -parse-as-library \
   -o "$STAGE_APP/Contents/MacOS/remote-agent-helper" \
   -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox \
   -framework CoreMedia -framework CoreVideo -framework CoreGraphics
+
+# 同时带上 x86_64 切片（Intel Mac 也能跑）：Swift 助手与 Rust 主进程都做 universal。
+# 需要 ~/.rustup 里装了 x86_64-apple-darwin 目标（rustup target add x86_64-apple-darwin）；
+# 没装时只产出本机架构并给出提示。
+HAVE_X86=false
+X86_LIBDIR="$("$HOME/.cargo/bin/rustc" --print target-libdir --target x86_64-apple-darwin 2>/dev/null || true)"
+if [[ -n "$X86_LIBDIR" && -d "$X86_LIBDIR" ]]; then
+  HAVE_X86=true
+fi
+if [[ "$HAVE_X86" == true ]]; then
+  echo "==> 编译采集编码助手（x86_64）"
+  clang -c -fobjc-arc -fmodules -O2 -arch x86_64 -mmacosx-version-min=14.0 \
+    "$ROOT/spikes/virtual-display/VirtualDisplay.m" \
+    -o "$WORK/VirtualDisplay-x86_64.o"
+  swiftc -O -parse-as-library -target x86_64-apple-macos14.0 \
+    -import-objc-header "$ROOT/spikes/virtual-display/VirtualDisplay.h" \
+    "$ROOT/spikes/mac-helper/RemoteAgentHelper.swift" \
+    "$WORK/VirtualDisplay-x86_64.o" \
+    -o "$WORK/remote-agent-helper-x86_64" \
+    -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox \
+    -framework CoreMedia -framework CoreVideo -framework CoreGraphics
+  lipo -create "$STAGE_APP/Contents/MacOS/remote-agent-helper" \
+    "$WORK/remote-agent-helper-x86_64" \
+    -output "$STAGE_APP/Contents/MacOS/remote-agent-helper"
+else
+  echo "提示：未安装 x86_64-apple-darwin Rust 目标，只构建本机架构（Intel Mac 上无法运行）" >&2
+fi
 
 cat > "$STAGE_APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -215,7 +242,14 @@ cd "$ROOT"
 # 发布产物不携带构建机的用户目录：panic 信息里的 file!() 会带绝对路径。
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rustup --remap-path-prefix=$ROOT=/src"
 cargo build --release -p mac-agent
-cp "$ROOT/target/release/remote-agent" "$STAGE_APP/Contents/MacOS/remote-agent"
+if [[ "$HAVE_X86" == true ]]; then
+  cargo build --release -p mac-agent --target x86_64-apple-darwin
+  lipo -create "$ROOT/target/release/remote-agent" \
+    "$ROOT/target/x86_64-apple-darwin/release/remote-agent" \
+    -output "$STAGE_APP/Contents/MacOS/remote-agent"
+else
+  cp "$ROOT/target/release/remote-agent" "$STAGE_APP/Contents/MacOS/remote-agent"
+fi
 
 echo "==> 签名独立 stage 整包"
 codesign --force --deep --sign "$IDENTITY" --identifier "$BUNDLE_ID" "$STAGE_APP" \

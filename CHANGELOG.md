@@ -2,6 +2,14 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 修复
+
+- Intel Mac 上初始化/更新 Mac 端「不生效」：`WinMacRemoteAgent.app` 以前只有 arm64 切片，x86_64 的 Mac 上
+  `remote-agent` 直接 `bad CPU type` 退出（LaunchAgent 反复拉起失败）。构建脚本现在同时编译 arm64 与 x86_64
+  并 `lipo` 成 universal 包；已重新构建并部署到 192.168.12.171（Intel i7，macOS 15.7.9），状态 ok、画面正常。
+
 ## [0.2.10] - 2026-12-18
 
 ### 修复
