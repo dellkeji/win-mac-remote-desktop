@@ -2,7 +2,7 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.3.0] - 2026-12-18
 
 ### 新增
 
@@ -182,6 +182,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.3.0]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.0
 [0.2.12]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.12
 [0.2.11]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.11
 [0.2.10]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.10
