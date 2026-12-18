@@ -1336,11 +1336,11 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(secondary_button("本机指纹")).clicked() {
+                        if ui.add(toolbar_button("本机指纹")).clicked() {
                             self.show_fingerprint = true;
                         }
                         ui.add_space(8.0);
-                        if ui.add(secondary_button("+ 添加")).clicked() {
+                        if ui.add(toolbar_button("+ 添加")).clicked() {
                             self.dialog = Some(Dialog::Edit {
                                 index: None,
                                 name: String::new(),
@@ -1629,195 +1629,208 @@ impl App {
         let mut diagnose = false;
         let mut quality_changed = false;
 
-        egui::TopBottomPanel::top("session_top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.add(secondary_button("断开")).clicked() {
-                    log_line("点击：断开");
-                    self.teardown("用户点击断开");
-                    return;
-                }
-                ui.label(egui::RichText::new(hosts::display_address(&addr)).strong());
-                ui.separator();
-                let text = if connected {
-                    status.map(StatusReport::describe).unwrap_or("已连接")
-                } else {
-                    &detail
-                };
-                let color = if connected && status == Some(StatusReport::Ok) {
-                    egui::Color32::from_rgb(60, 160, 90)
-                } else {
-                    egui::Color32::from_rgb(200, 140, 60)
-                };
-                ui.colored_label(color, text);
-                if restarting {
+        egui::TopBottomPanel::top("session_top")
+            .frame(
+                egui::Frame::NONE
+                    .fill(CARD_BG)
+                    .inner_margin(egui::Margin::symmetric(14, 7)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.horizontal(|ui| {
+                    if ui.add(toolbar_button("断开")).clicked() {
+                        log_line("点击：断开");
+                        self.teardown("用户点击断开");
+                        return;
+                    }
                     ui.label(
-                        egui::RichText::new("（正在重启 Mac 服务…）")
-                            .size(12.0)
-                            .color(TEXT_WEAK),
+                        egui::RichText::new(hosts::display_address(&addr))
+                            .size(13.5)
+                            .strong()
+                            .color(TEXT_MAIN),
                     );
-                }
-                if let Some(session) = self.session.as_ref() {
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{:.0} fps · {:.1} Mbps · {:.1} ms",
-                            session.stats.fps, session.stats.mbps, session.stats.decode_ms
-                        ))
-                        .color(egui::Color32::from_rgb(120, 128, 140)),
-                    );
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if connected {
-                        let file_btn_label = if self.file_browser.is_some() {
-                            "关闭文件"
-                        } else {
-                            "文件"
-                        };
-                        if ui.add(secondary_button(file_btn_label)).clicked() {
-                            if self.file_browser.is_some() {
-                                self.file_browser = None;
-                            } else {
-                                let mut browser = FileBrowser::new();
-                                // 打开时立即列出 home 根目录
-                                if let Some(net) = &self.net {
-                                    let id = browser.alloc_id();
-                                    browser.loading = Some(id);
-                                    let _ = net.file_ops.send(net::FileOp::List {
-                                        id,
-                                        path: "/".to_owned(),
-                                    });
-                                }
-                                self.file_browser = Some(browser);
-                            }
-                        }
-
-                        // 显示设置收进一个菜单：以后加画质档位/显示模式只加菜单项，顶栏不再变长。
-                        let mode = if self.actual_pixels {
-                            "实际像素"
-                        } else {
-                            "适应窗口"
-                        };
-                        egui::menu::menu_custom_button(
-                            ui,
-                            dropdown_button(&format!("显示：{mode}")),
-                            |ui| {
-                                style_wide_menu(ui, DISPLAY_MENU_WIDTH);
-                                let w = DISPLAY_MENU_WIDTH;
-                                menu_caption(ui, "显示模式");
-                                if menu_check_item(
-                                    ui,
-                                    w,
-                                    "适应窗口",
-                                    "等比缩放",
-                                    !self.actual_pixels,
-                                )
-                                .clicked()
-                                {
-                                    self.actual_pixels = false;
-                                    ui.close_menu();
-                                }
-                                if menu_check_item(
-                                    ui,
-                                    w,
-                                    "实际像素",
-                                    "1:1 · 可滚动",
-                                    self.actual_pixels,
-                                )
-                                .clicked()
-                                {
-                                    self.actual_pixels = true;
-                                    ui.close_menu();
-                                }
-                                ui.add_space(2.0);
-                                ui.separator();
-                                menu_caption(ui, "画质");
-                                for (i, (name, kbps)) in QUALITY_TIERS.iter().enumerate() {
-                                    let hint = format!("{} Mbps", kbps / 1000);
-                                    let current = self.quality % QUALITY_TIERS.len() == i;
-                                    if menu_check_item(ui, w, name, &hint, current).clicked() {
-                                        if !current {
-                                            self.quality = i;
-                                            self.bitrate = *kbps;
-                                            quality_changed = true;
-                                        }
-                                        ui.close_menu();
-                                    }
-                                }
-                                ui.add_space(2.0);
-                            },
+                    let text = if connected {
+                        status.map(StatusReport::describe).unwrap_or("已连接")
+                    } else {
+                        &detail
+                    };
+                    status_pill(ui, text, connected && status == Some(StatusReport::Ok));
+                    if restarting {
+                        ui.label(
+                            egui::RichText::new("正在重启 Mac 服务…")
+                                .size(12.0)
+                                .color(TEXT_WEAK),
                         );
                     }
-
-                    // 「更多」：低频操作（诊断、更新 Mac 端、初始化这台 Mac）+ 本机选项（滚轮方向）。
-                    egui::menu::menu_custom_button(ui, dropdown_button("更多"), |ui| {
-                        style_wide_menu(ui, COMMAND_MENU_WIDTH);
-                        let w = COMMAND_MENU_WIDTH;
-                        if menu_check_item(ui, w, "诊断", "", false).clicked() {
-                            log_line("点击：诊断");
-                            diagnose = true;
-                            ui.close_menu();
-                        }
-                        if connected
-                            && has_bundle
-                            && menu_check_item(ui, w, "更新 Mac 端", "", false).clicked()
-                        {
-                            self.confirm_update = true;
-                            ui.close_menu();
-                        }
-                        if !connected
-                            && menu_check_item(ui, w, "初始化这台 Mac", "", false).clicked()
-                        {
-                            log_line("点击：初始化");
-                            reinit = true;
-                            ui.close_menu();
-                        }
+                    if let Some(session) = self.session.as_ref() {
                         ui.add_space(2.0);
-                        ui.separator();
-                        menu_caption(ui, "滚轮方向");
-                        if menu_check_item(ui, w, "Mac 风格（自然）", "", !self.wheel_windows)
-                            .clicked()
-                        {
-                            if self.wheel_windows {
-                                self.wheel_windows = false;
-                                if let Err(error) = (hosts::Settings {
-                                    wheel_windows: false,
-                                })
-                                .save()
-                                {
-                                    log_line(&format!("保存滚轮设置失败：{error}"));
-                                }
-                            }
-                            ui.close_menu();
-                        }
-                        if menu_check_item(ui, w, "Windows 风格（传统）", "", self.wheel_windows)
-                            .clicked()
-                        {
-                            if !self.wheel_windows {
-                                self.wheel_windows = true;
-                                if let Err(error) = (hosts::Settings {
-                                    wheel_windows: true,
-                                })
-                                .save()
-                                {
-                                    log_line(&format!("保存滚轮设置失败：{error}"));
-                                }
-                            }
-                            ui.close_menu();
-                        }
-                        ui.add_space(2.0);
-                    });
-
-                    let details = if self.show_stats {
-                        "隐藏详情"
-                    } else {
-                        "详细信息"
-                    };
-                    if ui.add(secondary_button(details)).clicked() {
-                        self.show_stats = !self.show_stats;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{:.0} fps · {:.1} Mbps · {:.1} ms",
+                                session.stats.fps, session.stats.mbps, session.stats.decode_ms
+                            ))
+                            .size(12.0)
+                            .color(TEXT_WEAK),
+                        );
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if connected {
+                            let file_btn_label = if self.file_browser.is_some() {
+                                "关闭文件"
+                            } else {
+                                "文件"
+                            };
+                            if ui.add(toolbar_button(file_btn_label)).clicked() {
+                                if self.file_browser.is_some() {
+                                    self.file_browser = None;
+                                } else {
+                                    let mut browser = FileBrowser::new();
+                                    // 打开时立即列出 home 根目录
+                                    if let Some(net) = &self.net {
+                                        let id = browser.alloc_id();
+                                        browser.loading = Some(id);
+                                        let _ = net.file_ops.send(net::FileOp::List {
+                                            id,
+                                            path: "/".to_owned(),
+                                        });
+                                    }
+                                    self.file_browser = Some(browser);
+                                }
+                            }
+
+                            // 显示设置收进一个菜单：以后加画质档位/显示模式只加菜单项，顶栏不再变长。
+                            let mode = if self.actual_pixels {
+                                "实际像素"
+                            } else {
+                                "适应窗口"
+                            };
+                            egui::menu::menu_custom_button(
+                                ui,
+                                dropdown_button(&format!("显示：{mode}")),
+                                |ui| {
+                                    style_wide_menu(ui, DISPLAY_MENU_WIDTH);
+                                    let w = DISPLAY_MENU_WIDTH;
+                                    menu_caption(ui, "显示模式");
+                                    if menu_check_item(
+                                        ui,
+                                        w,
+                                        "适应窗口",
+                                        "等比缩放",
+                                        !self.actual_pixels,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.actual_pixels = false;
+                                        ui.close_menu();
+                                    }
+                                    if menu_check_item(
+                                        ui,
+                                        w,
+                                        "实际像素",
+                                        "1:1 · 可滚动",
+                                        self.actual_pixels,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.actual_pixels = true;
+                                        ui.close_menu();
+                                    }
+                                    ui.add_space(2.0);
+                                    ui.separator();
+                                    menu_caption(ui, "画质");
+                                    for (i, (name, kbps)) in QUALITY_TIERS.iter().enumerate() {
+                                        let hint = format!("{} Mbps", kbps / 1000);
+                                        let current = self.quality % QUALITY_TIERS.len() == i;
+                                        if menu_check_item(ui, w, name, &hint, current).clicked() {
+                                            if !current {
+                                                self.quality = i;
+                                                self.bitrate = *kbps;
+                                                quality_changed = true;
+                                            }
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    ui.add_space(2.0);
+                                },
+                            );
+                        }
+
+                        // 「更多」：低频操作（诊断、更新 Mac 端、初始化这台 Mac）+ 本机选项（滚轮方向）。
+                        egui::menu::menu_custom_button(ui, dropdown_button("更多"), |ui| {
+                            style_wide_menu(ui, COMMAND_MENU_WIDTH);
+                            let w = COMMAND_MENU_WIDTH;
+                            if menu_check_item(ui, w, "诊断", "", false).clicked() {
+                                log_line("点击：诊断");
+                                diagnose = true;
+                                ui.close_menu();
+                            }
+                            if connected
+                                && has_bundle
+                                && menu_check_item(ui, w, "更新 Mac 端", "", false).clicked()
+                            {
+                                self.confirm_update = true;
+                                ui.close_menu();
+                            }
+                            if !connected
+                                && menu_check_item(ui, w, "初始化这台 Mac", "", false).clicked()
+                            {
+                                log_line("点击：初始化");
+                                reinit = true;
+                                ui.close_menu();
+                            }
+                            ui.add_space(2.0);
+                            ui.separator();
+                            menu_caption(ui, "滚轮方向");
+                            if menu_check_item(ui, w, "Mac 风格（自然）", "", !self.wheel_windows)
+                                .clicked()
+                            {
+                                if self.wheel_windows {
+                                    self.wheel_windows = false;
+                                    if let Err(error) = (hosts::Settings {
+                                        wheel_windows: false,
+                                    })
+                                    .save()
+                                    {
+                                        log_line(&format!("保存滚轮设置失败：{error}"));
+                                    }
+                                }
+                                ui.close_menu();
+                            }
+                            if menu_check_item(
+                                ui,
+                                w,
+                                "Windows 风格（传统）",
+                                "",
+                                self.wheel_windows,
+                            )
+                            .clicked()
+                            {
+                                if !self.wheel_windows {
+                                    self.wheel_windows = true;
+                                    if let Err(error) = (hosts::Settings {
+                                        wheel_windows: true,
+                                    })
+                                    .save()
+                                    {
+                                        log_line(&format!("保存滚轮设置失败：{error}"));
+                                    }
+                                }
+                                ui.close_menu();
+                            }
+                            ui.add_space(2.0);
+                        });
+
+                        let details = if self.show_stats {
+                            "隐藏详情"
+                        } else {
+                            "详细信息"
+                        };
+                        if ui.add(toolbar_button(details)).clicked() {
+                            self.show_stats = !self.show_stats;
+                        }
+                    });
                 });
             });
-        });
 
         if quality_changed {
             if let Some(net) = self.net.as_ref() {
@@ -3904,10 +3917,8 @@ fn dropdown_button(label: &str) -> egui::Button<'static> {
         },
     );
     egui::Button::new(egui::WidgetText::LayoutJob(job))
-        .fill(egui::Color32::TRANSPARENT)
-        .stroke(egui::Stroke::new(1.0_f32, BORDER))
         .corner_radius(8)
-        .min_size(egui::vec2(76.0, 32.0))
+        .min_size(egui::vec2(0.0, 30.0))
 }
 
 /// 菜单项：整行可点，悬停有底色，危险操作显示为红色。
@@ -3994,6 +4005,46 @@ fn wheel_delta(scroll: egui::Vec2, windows_style: bool) -> (i32, i32) {
     } else {
         (scroll.x as i32, -scroll.y as i32)
     }
+}
+
+/// 顶栏按钮：无描边的浅底胶囊，悬停底色自动加深；比一圈描边干净。
+fn toolbar_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(text.to_owned())
+            .size(13.5)
+            .color(TEXT_MAIN),
+    )
+    .corner_radius(8)
+    .min_size(egui::vec2(0.0, 30.0))
+}
+
+/// 状态胶囊：圆点 + 文字 + 浅色底，状态不只靠颜色表达。
+fn status_pill(ui: &mut egui::Ui, text: &str, ok: bool) {
+    let (bg, fg, dot) = if ok {
+        (
+            egui::Color32::from_rgb(232, 245, 236),
+            egui::Color32::from_rgb(26, 120, 66),
+            egui::Color32::from_rgb(52, 168, 106),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(255, 242, 224),
+            egui::Color32::from_rgb(146, 90, 16),
+            egui::Color32::from_rgb(226, 152, 46),
+        )
+    };
+    egui::Frame::NONE
+        .fill(bg)
+        .corner_radius(egui::CornerRadius::same(11))
+        .inner_margin(egui::Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 3.0, dot);
+                ui.label(egui::RichText::new(text).size(12.0).color(fg));
+            });
+        });
 }
 
 /// 自绘的关闭叉号。用线条画而不是字符，避免字体缺字形显示成方框。
