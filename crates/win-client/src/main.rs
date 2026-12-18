@@ -1630,59 +1630,6 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if connected {
-                        let tier = QUALITY_TIERS[self.quality % QUALITY_TIERS.len()];
-                        if ui
-                            .add(secondary_button(&format!("画质：{}", tier.0)))
-                            .on_hover_text(
-                                "点击切换码率：标准 12 Mbps / 高清 20 Mbps / 超清 32 Mbps",
-                            )
-                            .clicked()
-                        {
-                            self.quality = (self.quality + 1) % QUALITY_TIERS.len();
-                            self.bitrate = QUALITY_TIERS[self.quality].1;
-                            quality_changed = true;
-                        }
-                        let pixel_label = if self.actual_pixels {
-                            "模式：实际像素"
-                        } else {
-                            "模式：适应窗口"
-                        };
-                        if ui
-                            .add(secondary_button(pixel_label))
-                            .on_hover_text(
-                                "点一下切换：实际像素 1:1 不缩放（可滚动）/ 适应窗口等比缩放",
-                            )
-                            .clicked()
-                        {
-                            self.actual_pixels = !self.actual_pixels;
-                        }
-                    }
-                    let details = if self.show_stats {
-                        "隐藏详情"
-                    } else {
-                        "详细信息"
-                    };
-                    if ui.add(secondary_button(details)).clicked() {
-                        self.show_stats = !self.show_stats;
-                    }
-                    if ui.add(secondary_button("诊断")).clicked() {
-                        log_line("点击：诊断");
-                        diagnose = true;
-                    }
-                    if connected
-                        && has_bundle
-                        && ui
-                            .add(secondary_button("更新 Mac 端"))
-                            .on_hover_text("上传本机安装包到 Mac 并重启服务，连接会短暂中断")
-                            .clicked()
-                    {
-                        self.confirm_update = true;
-                    }
-                    if !connected && ui.add(secondary_button("初始化这台 Mac")).clicked() {
-                        log_line("点击：初始化");
-                        reinit = true;
-                    }
-                    if connected {
                         let file_btn_label = if self.file_browser.is_some() {
                             "关闭文件"
                         } else {
@@ -1705,6 +1652,82 @@ impl App {
                                 self.file_browser = Some(browser);
                             }
                         }
+
+                        // 显示设置收进一个菜单：以后加画质档位/显示模式只加菜单项，顶栏不再变长。
+                        let mode = if self.actual_pixels {
+                            "实际像素"
+                        } else {
+                            "适应窗口"
+                        };
+                        egui::menu::menu_custom_button(
+                            ui,
+                            secondary_button(&format!("显示：{mode} ▼")),
+                            |ui| {
+                                style_menu(ui);
+                                ui.label(
+                                    egui::RichText::new("显示模式").size(11.5).color(TEXT_WEAK),
+                                );
+                                if check_item(ui, "适应窗口（等比缩放）", !self.actual_pixels)
+                                    .clicked()
+                                {
+                                    self.actual_pixels = false;
+                                    ui.close_menu();
+                                }
+                                if check_item(ui, "实际像素（1:1 可滚动）", self.actual_pixels)
+                                    .clicked()
+                                {
+                                    self.actual_pixels = true;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new("画质（码率）")
+                                        .size(11.5)
+                                        .color(TEXT_WEAK),
+                                );
+                                for (i, (name, kbps)) in QUALITY_TIERS.iter().enumerate() {
+                                    let label = format!("{name} · {} Mbps", kbps / 1000);
+                                    let current = self.quality % QUALITY_TIERS.len() == i;
+                                    if check_item(ui, &label, current).clicked() {
+                                        if !current {
+                                            self.quality = i;
+                                            self.bitrate = *kbps;
+                                            quality_changed = true;
+                                        }
+                                        ui.close_menu();
+                                    }
+                                }
+                            },
+                        );
+                    }
+
+                    // 「更多」：低频操作（诊断、更新 Mac 端、初始化这台 Mac）收进来。
+                    egui::menu::menu_custom_button(ui, secondary_button("更多 ▼"), |ui| {
+                        style_menu(ui);
+                        if menu_item(ui, "诊断", false).clicked() {
+                            log_line("点击：诊断");
+                            diagnose = true;
+                            ui.close_menu();
+                        }
+                        if connected && has_bundle && menu_item(ui, "更新 Mac 端", false).clicked()
+                        {
+                            self.confirm_update = true;
+                            ui.close_menu();
+                        }
+                        if !connected && menu_item(ui, "初始化这台 Mac", false).clicked() {
+                            log_line("点击：初始化");
+                            reinit = true;
+                            ui.close_menu();
+                        }
+                    });
+
+                    let details = if self.show_stats {
+                        "隐藏详情"
+                    } else {
+                        "详细信息"
+                    };
+                    if ui.add(secondary_button(details)).clicked() {
+                        self.show_stats = !self.show_stats;
                     }
                 });
             });
@@ -3788,6 +3811,42 @@ fn menu_item(ui: &mut egui::Ui, text: &str, danger: bool) -> egui::Response {
             text,
             egui::FontId::proportional(13.5),
             color,
+        );
+    }
+    response
+}
+
+/// 带勾选的菜单项：当前选中项用自绘对勾标出（中文字体没有 ✓ 字形），文字高亮。
+fn check_item(ui: &mut egui::Ui, text: &str, checked: bool) -> egui::Response {
+    let width = MENU_WIDTH.min(ui.available_width().max(60.0));
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if response.hovered() {
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::same(6),
+                egui::Color32::from_rgb(240, 243, 249),
+            );
+        }
+        if checked {
+            let c = rect.left_center() + egui::vec2(14.0, 0.0);
+            let stroke = egui::Stroke::new(1.8_f32, ACCENT);
+            painter.line_segment(
+                [c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.0, 3.5)],
+                stroke,
+            );
+            painter.line_segment(
+                [c + egui::vec2(-1.0, 3.5), c + egui::vec2(5.0, -4.0)],
+                stroke,
+            );
+        }
+        painter.text(
+            rect.left_center() + egui::vec2(30.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            text,
+            egui::FontId::proportional(13.5),
+            if checked { ACCENT } else { TEXT_MAIN },
         );
     }
     response
