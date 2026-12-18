@@ -1661,34 +1661,42 @@ impl App {
                         };
                         egui::menu::menu_custom_button(
                             ui,
-                            secondary_button(&format!("显示：{mode} ▼")),
+                            dropdown_button(&format!("显示：{mode}")),
                             |ui| {
-                                style_menu(ui);
-                                ui.label(
-                                    egui::RichText::new("显示模式").size(11.5).color(TEXT_WEAK),
-                                );
-                                if check_item(ui, "适应窗口（等比缩放）", !self.actual_pixels)
-                                    .clicked()
+                                style_wide_menu(ui, DISPLAY_MENU_WIDTH);
+                                let w = DISPLAY_MENU_WIDTH;
+                                menu_caption(ui, "显示模式");
+                                if menu_check_item(
+                                    ui,
+                                    w,
+                                    "适应窗口",
+                                    "等比缩放",
+                                    !self.actual_pixels,
+                                )
+                                .clicked()
                                 {
                                     self.actual_pixels = false;
                                     ui.close_menu();
                                 }
-                                if check_item(ui, "实际像素（1:1 可滚动）", self.actual_pixels)
-                                    .clicked()
+                                if menu_check_item(
+                                    ui,
+                                    w,
+                                    "实际像素",
+                                    "1:1 · 可滚动",
+                                    self.actual_pixels,
+                                )
+                                .clicked()
                                 {
                                     self.actual_pixels = true;
                                     ui.close_menu();
                                 }
+                                ui.add_space(2.0);
                                 ui.separator();
-                                ui.label(
-                                    egui::RichText::new("画质（码率）")
-                                        .size(11.5)
-                                        .color(TEXT_WEAK),
-                                );
+                                menu_caption(ui, "画质");
                                 for (i, (name, kbps)) in QUALITY_TIERS.iter().enumerate() {
-                                    let label = format!("{name} · {} Mbps", kbps / 1000);
+                                    let hint = format!("{} Mbps", kbps / 1000);
                                     let current = self.quality % QUALITY_TIERS.len() == i;
-                                    if check_item(ui, &label, current).clicked() {
+                                    if menu_check_item(ui, w, name, &hint, current).clicked() {
                                         if !current {
                                             self.quality = i;
                                             self.bitrate = *kbps;
@@ -1697,24 +1705,29 @@ impl App {
                                         ui.close_menu();
                                     }
                                 }
+                                ui.add_space(2.0);
                             },
                         );
                     }
 
                     // 「更多」：低频操作（诊断、更新 Mac 端、初始化这台 Mac）收进来。
-                    egui::menu::menu_custom_button(ui, secondary_button("更多 ▼"), |ui| {
-                        style_menu(ui);
-                        if menu_item(ui, "诊断", false).clicked() {
+                    egui::menu::menu_custom_button(ui, dropdown_button("更多"), |ui| {
+                        style_wide_menu(ui, COMMAND_MENU_WIDTH);
+                        let w = COMMAND_MENU_WIDTH;
+                        if menu_item_width(ui, w, "诊断", false).clicked() {
                             log_line("点击：诊断");
                             diagnose = true;
                             ui.close_menu();
                         }
-                        if connected && has_bundle && menu_item(ui, "更新 Mac 端", false).clicked()
+                        if connected
+                            && has_bundle
+                            && menu_item_width(ui, w, "更新 Mac 端", false).clicked()
                         {
                             self.confirm_update = true;
                             ui.close_menu();
                         }
-                        if !connected && menu_item(ui, "初始化这台 Mac", false).clicked() {
+                        if !connected && menu_item_width(ui, w, "初始化这台 Mac", false).clicked()
+                        {
                             log_line("点击：初始化");
                             reinit = true;
                             ui.close_menu();
@@ -3780,25 +3793,73 @@ fn modal(ctx: &egui::Context, title: &str, width: f32, add: impl FnOnce(&mut egu
 /// 右键菜单的统一版式：更宽的行、统一内边距。
 /// 菜单固定宽度：浮动层里 `available_width()` 近似无限，用它会撑满屏幕。
 const MENU_WIDTH: f32 = 150.0;
+/// 顶栏「显示」菜单：左边勾选列 + 标签 + 右侧弱色提示。
+const DISPLAY_MENU_WIDTH: f32 = 236.0;
+/// 顶栏「更多」菜单：命令列表。
+const COMMAND_MENU_WIDTH: f32 = 172.0;
+/// 菜单悬停/选中底色与圆角（现代样式：低饱和浅灰底、大圆角）。
+const MENU_HOVER_BG: egui::Color32 = egui::Color32::from_rgb(241, 243, 247);
 
 fn style_menu(ui: &mut egui::Ui) {
-    ui.set_width(MENU_WIDTH);
+    style_wide_menu(ui, MENU_WIDTH);
+}
+
+fn style_wide_menu(ui: &mut egui::Ui, width: f32) {
+    ui.set_width(width);
     ui.spacing_mut().button_padding = egui::vec2(10.0, 8.0);
     ui.spacing_mut().item_spacing.y = 2.0;
 }
 
+/// 菜单分组标题：小号弱色字。
+fn menu_caption(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(text).size(11.5).color(TEXT_WEAK));
+    ui.add_space(2.0);
+}
+
+/// 顶栏下拉按钮：标签 13.5px，尾部小三角 8.5px 弱色，避免 14px 的 ▼ 显得笨重。
+fn dropdown_button(label: &str) -> egui::Button<'static> {
+    use egui::text::LayoutJob;
+    let mut job = LayoutJob::default();
+    job.append(
+        label,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(13.5),
+            color: TEXT_MAIN,
+            valign: egui::Align::Center,
+            ..Default::default()
+        },
+    );
+    job.append(
+        "  ▼",
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(8.5),
+            color: TEXT_WEAK,
+            valign: egui::Align::Center,
+            ..Default::default()
+        },
+    );
+    egui::Button::new(egui::WidgetText::LayoutJob(job))
+        .fill(egui::Color32::TRANSPARENT)
+        .stroke(egui::Stroke::new(1.0_f32, BORDER))
+        .corner_radius(8)
+        .min_size(egui::vec2(76.0, 32.0))
+}
+
 /// 菜单项：整行可点，悬停有底色，危险操作显示为红色。
 fn menu_item(ui: &mut egui::Ui, text: &str, danger: bool) -> egui::Response {
-    let width = MENU_WIDTH.min(ui.available_width().max(60.0));
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+    menu_item_width(ui, MENU_WIDTH, text, danger)
+}
+
+/// 指定宽度的菜单项（顶栏菜单用）。
+fn menu_item_width(ui: &mut egui::Ui, width: f32, text: &str, danger: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if response.hovered() {
-            painter.rect_filled(
-                rect,
-                egui::CornerRadius::same(6),
-                egui::Color32::from_rgb(240, 243, 249),
-            );
+            painter.rect_filled(rect, egui::CornerRadius::same(8), MENU_HOVER_BG);
         }
         let color = if danger {
             egui::Color32::from_rgb(198, 62, 62)
@@ -3806,7 +3867,7 @@ fn menu_item(ui: &mut egui::Ui, text: &str, danger: bool) -> egui::Response {
             TEXT_MAIN
         };
         painter.text(
-            rect.left_center() + egui::vec2(10.0, 0.0),
+            rect.left_center() + egui::vec2(12.0, 0.0),
             egui::Align2::LEFT_CENTER,
             text,
             egui::FontId::proportional(13.5),
@@ -3816,21 +3877,23 @@ fn menu_item(ui: &mut egui::Ui, text: &str, danger: bool) -> egui::Response {
     response
 }
 
-/// 带勾选的菜单项：当前选中项用自绘对勾标出（中文字体没有 ✓ 字形），文字高亮。
-fn check_item(ui: &mut egui::Ui, text: &str, checked: bool) -> egui::Response {
-    let width = MENU_WIDTH.min(ui.available_width().max(60.0));
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+/// 带勾选的菜单项：左侧固定勾选列（自绘对勾，中文字体没有 ✓ 字形），
+/// 右侧可放弱色提示（如码率、缩放说明），标签始终对齐。
+fn menu_check_item(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    hint: &str,
+    checked: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if response.hovered() {
-            painter.rect_filled(
-                rect,
-                egui::CornerRadius::same(6),
-                egui::Color32::from_rgb(240, 243, 249),
-            );
+            painter.rect_filled(rect, egui::CornerRadius::same(8), MENU_HOVER_BG);
         }
         if checked {
-            let c = rect.left_center() + egui::vec2(14.0, 0.0);
+            let c = rect.left_center() + egui::vec2(16.0, 0.0);
             let stroke = egui::Stroke::new(1.8_f32, ACCENT);
             painter.line_segment(
                 [c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.0, 3.5)],
@@ -3842,12 +3905,21 @@ fn check_item(ui: &mut egui::Ui, text: &str, checked: bool) -> egui::Response {
             );
         }
         painter.text(
-            rect.left_center() + egui::vec2(30.0, 0.0),
+            rect.left_center() + egui::vec2(34.0, 0.0),
             egui::Align2::LEFT_CENTER,
-            text,
+            label,
             egui::FontId::proportional(13.5),
             if checked { ACCENT } else { TEXT_MAIN },
         );
+        if !hint.is_empty() {
+            painter.text(
+                rect.right_center() - egui::vec2(12.0, 0.0),
+                egui::Align2::RIGHT_CENTER,
+                hint,
+                egui::FontId::proportional(11.5),
+                TEXT_WEAK,
+            );
+        }
     }
     response
 }
