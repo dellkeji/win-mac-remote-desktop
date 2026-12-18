@@ -399,6 +399,8 @@ struct App {
     restart_force: bool,
     /// 上一帧窗口是否聚焦，用于识别“切回来”这个动作。
     was_focused: bool,
+    /// 滚轮方向：false = Mac 风格（自然，默认）；true = Windows 风格（反向）。
+    wheel_windows: bool,
 }
 
 impl App {
@@ -463,6 +465,7 @@ impl App {
             agent_app_error: None,
             restart_force: false,
             was_focused: true,
+            wheel_windows: hosts::Settings::load().wheel_windows,
         };
         // --audio-dump：开启录制。没有输出设备时 AudioSink 不存在，收不到音频。
         if app.audio_dump.is_some() {
@@ -1710,28 +1713,63 @@ impl App {
                         );
                     }
 
-                    // 「更多」：低频操作（诊断、更新 Mac 端、初始化这台 Mac）收进来。
+                    // 「更多」：低频操作（诊断、更新 Mac 端、初始化这台 Mac）+ 本机选项（滚轮方向）。
                     egui::menu::menu_custom_button(ui, dropdown_button("更多"), |ui| {
                         style_wide_menu(ui, COMMAND_MENU_WIDTH);
                         let w = COMMAND_MENU_WIDTH;
-                        if menu_item_width(ui, w, "诊断", false).clicked() {
+                        if menu_check_item(ui, w, "诊断", "", false).clicked() {
                             log_line("点击：诊断");
                             diagnose = true;
                             ui.close_menu();
                         }
                         if connected
                             && has_bundle
-                            && menu_item_width(ui, w, "更新 Mac 端", false).clicked()
+                            && menu_check_item(ui, w, "更新 Mac 端", "", false).clicked()
                         {
                             self.confirm_update = true;
                             ui.close_menu();
                         }
-                        if !connected && menu_item_width(ui, w, "初始化这台 Mac", false).clicked()
+                        if !connected
+                            && menu_check_item(ui, w, "初始化这台 Mac", "", false).clicked()
                         {
                             log_line("点击：初始化");
                             reinit = true;
                             ui.close_menu();
                         }
+                        ui.add_space(2.0);
+                        ui.separator();
+                        menu_caption(ui, "滚轮方向");
+                        if menu_check_item(ui, w, "Mac 风格（自然）", "", !self.wheel_windows)
+                            .clicked()
+                        {
+                            if self.wheel_windows {
+                                self.wheel_windows = false;
+                                if let Err(error) = (hosts::Settings {
+                                    wheel_windows: false,
+                                })
+                                .save()
+                                {
+                                    log_line(&format!("保存滚轮设置失败：{error}"));
+                                }
+                            }
+                            ui.close_menu();
+                        }
+                        if menu_check_item(ui, w, "Windows 风格（传统）", "", self.wheel_windows)
+                            .clicked()
+                        {
+                            if !self.wheel_windows {
+                                self.wheel_windows = true;
+                                if let Err(error) = (hosts::Settings {
+                                    wheel_windows: true,
+                                })
+                                .save()
+                                {
+                                    log_line(&format!("保存滚轮设置失败：{error}"));
+                                }
+                            }
+                            ui.close_menu();
+                        }
+                        ui.add_space(2.0);
                     });
 
                     let details = if self.show_stats {
@@ -2799,16 +2837,11 @@ impl App {
         }
         session.physical_buttons = buttons;
 
-        // 滚轮
+        // 滚轮：默认 Mac 风格（与当前一致）；选 Windows 风格时两轴反向。
         let scroll = ctx.input(|i| i.raw_scroll_delta);
         if mapped.is_some() && (scroll.x.abs() > 0.01 || scroll.y.abs() > 0.01) {
-            net.send_input(
-                &mut session.sent,
-                InputEvent::Wheel {
-                    dx: scroll.x as i32,
-                    dy: -scroll.y as i32,
-                },
-            );
+            let (dx, dy) = wheel_delta(scroll, self.wheel_windows);
+            net.send_input(&mut session.sent, InputEvent::Wheel { dx, dy });
         }
 
         // 解码失败后请求关键帧
@@ -3796,7 +3829,7 @@ const MENU_WIDTH: f32 = 150.0;
 /// 顶栏「显示」菜单：左边勾选列 + 标签 + 右侧弱色提示。
 const DISPLAY_MENU_WIDTH: f32 = 236.0;
 /// 顶栏「更多」菜单：命令列表。
-const COMMAND_MENU_WIDTH: f32 = 172.0;
+const COMMAND_MENU_WIDTH: f32 = 200.0;
 /// 菜单悬停/选中底色与圆角（现代样式：低饱和浅灰底、大圆角）。
 const MENU_HOVER_BG: egui::Color32 = egui::Color32::from_rgb(241, 243, 247);
 
@@ -3922,6 +3955,16 @@ fn menu_check_item(
         }
     }
     response
+}
+
+/// 把 egui 的滚轮增量换算成发给 Mac 的 Wheel 事件。
+/// windows_style=false（默认）：Mac 风格 dy 取反；true：Windows 风格两轴反向。
+fn wheel_delta(scroll: egui::Vec2, windows_style: bool) -> (i32, i32) {
+    if windows_style {
+        (scroll.x as i32, scroll.y as i32)
+    } else {
+        (scroll.x as i32, -scroll.y as i32)
+    }
 }
 
 /// 自绘的关闭叉号。用线条画而不是字符，避免字体缺字形显示成方框。
@@ -4081,6 +4124,16 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_direction_follows_style() {
+        // 当前 Mac 风格：纵向取反，横向保持。
+        assert_eq!(wheel_delta(egui::vec2(3.0, 5.0), false), (3, -5));
+        // Windows 风格：两轴反向。
+        assert_eq!(wheel_delta(egui::vec2(3.0, 5.0), true), (3, 5));
+        assert_eq!(wheel_delta(egui::vec2(0.0, -2.0), true), (0, -2));
+        assert_eq!(wheel_delta(egui::vec2(0.0, -2.0), false), (0, 2));
+    }
 
     #[test]
     fn restart_is_rate_limited_and_bounded() {

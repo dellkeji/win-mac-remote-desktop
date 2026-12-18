@@ -151,6 +151,41 @@ impl Host {
     }
 }
 
+/// 客户端本机偏好（与地址簿分开存，跨会话保留）。
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Settings {
+    /// 滚轮方向：false = Mac 风格（自然，默认）；true = Windows 风格（传统，方向相反）。
+    #[serde(default)]
+    pub wheel_windows: bool,
+}
+
+impl Settings {
+    pub fn path() -> PathBuf {
+        config_dir().join("settings.json")
+    }
+
+    pub fn load() -> Self {
+        match std::fs::read_to_string(Self::path()) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
+                eprintln!("本机设置格式错误，已忽略：{error}");
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self)?;
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, text)?;
+        std::fs::rename(&temp, &path)
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct HostBook {
     #[serde(default)]

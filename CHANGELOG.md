@@ -2,6 +2,13 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 新增
+
+- 顶栏「更多 → 滚轮方向」可选 **Mac 风格（自然，默认，与之前一致）** 或 **Windows 风格（传统，两轴反向）**；
+  选择保存到 `~/.config/win-mac-remote/settings.json`，重启客户端后保留。当前选中项打勾。
+
 ## [0.2.12] - 2026-12-18
 
 ### 变更
