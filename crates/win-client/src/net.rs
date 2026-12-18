@@ -85,7 +85,8 @@ impl ConnectionState {
 
     pub fn ready(&self, generation: u64) -> bool {
         same_session(generation, self.generation.load(Ordering::Acquire))
-            && self.status.load(Ordering::Acquire) == StatusReport::Ok.to_wire()
+            && StatusReport::from_wire(self.status.load(Ordering::Acquire))
+                .is_some_and(input_allowed)
     }
 }
 
@@ -244,11 +245,24 @@ fn is_release(message: &Message) -> bool {
     )
 }
 
+/// 是否允许把输入发给 Mac：正常时允许；采集还没出帧（等待录屏确认/采集重启）也允许，
+/// 因为输入注入与画面采集无关。只有权限/锁定等异常状态才拦截。
+pub fn input_allowed(status: StatusReport) -> bool {
+    matches!(
+        status,
+        StatusReport::Ok | StatusReport::WaitingForScreenApproval
+    )
+}
+
 fn accepts_outgoing(outgoing: &Outgoing, generation: u64, status: StatusReport) -> bool {
-    same_session(outgoing.generation, generation)
-        && (!matches!(outgoing.message, Message::Input(_) | Message::Clipboard(_))
-            || status == StatusReport::Ok
-            || is_release(&outgoing.message))
+    if !same_session(outgoing.generation, generation) {
+        return false;
+    }
+    match &outgoing.message {
+        Message::Input(_) => input_allowed(status) || is_release(&outgoing.message),
+        Message::Clipboard(_) => status == StatusReport::Ok,
+        _ => true,
+    }
 }
 
 fn is_unknown_frame_kind(error: &anyhow::Error) -> bool {
@@ -526,7 +540,7 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                                         status = new_status;
                                         io.state.status.store(status.to_wire(), Ordering::Release);
                                         let _ = io.events.send(NetEvent::Status { generation, status });
-                                        if status != StatusReport::Ok {
+                                        if !input_allowed(status) {
                                             if let Err(error) = release_remote(&mut sender, &mut sent, false).await {
                                                 break format!("释放输入失败：{error:#}");
                                             }
@@ -707,6 +721,24 @@ mod tests {
             &release,
             3,
             StatusReport::MissingAccessibilityPermission
+        ));
+        // 采集还没出帧时输入照常放行，剪贴板仍拦。
+        assert!(accepts_outgoing(
+            &press,
+            3,
+            StatusReport::WaitingForScreenApproval
+        ));
+        let clip = Outgoing {
+            generation: 3,
+            message: Message::Clipboard(proto::ClipboardData {
+                format: proto::ClipFormat::Utf8,
+                data: b"hi".to_vec(),
+            }),
+        };
+        assert!(!accepts_outgoing(
+            &clip,
+            3,
+            StatusReport::WaitingForScreenApproval
         ));
     }
 

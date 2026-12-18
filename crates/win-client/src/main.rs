@@ -971,8 +971,11 @@ impl App {
                 }
                 NetEvent::Status { generation, status } => {
                     if net::same_session(generation, net.generation) && net.status != Some(status) {
-                        if let Some(session) = self.session.as_mut() {
-                            release_all(session, Some(net));
+                        // 采集还没出帧（等待录屏确认/采集重启）不打断输入；只有权限/状态异常才释放按键。
+                        if !net::input_allowed(status) {
+                            if let Some(session) = self.session.as_mut() {
+                                release_all(session, Some(net));
+                            }
                         }
                         net.status = Some(status);
                         match status {

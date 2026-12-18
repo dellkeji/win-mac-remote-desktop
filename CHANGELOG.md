@@ -2,6 +2,14 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.10] - 2026-12-18
+
+### 修复
+
+- 连接后有时约 10 秒内无法操作：Mac 端采集刚启动/重启或还没出帧时状态为「等待 Mac 端确认录屏授权」，
+  客户端把该状态下所有输入都丢弃了。现在这个状态下输入照常发送（输入注入与画面采集无关）；
+  只有权限缺失、锁屏等真正异常的状态才拦输入并释放按键。
+
 ## [0.2.9] - 2026-12-17
 
 ### 修复
@@ -142,6 +150,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.2.10]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.10
 [0.2.9]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.9
 [0.2.8]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.8
 [0.2.7]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.7
