@@ -2,25 +2,22 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.2.12] - 2026-12-18
 
 ### 变更
 
-- 13 台 Mac 重新统一关闭「点按墙纸以显示桌面」：实测 127（macOS 26.6.1）上该功能坏的——点壁纸既不隐藏也不恢复，
-  应用藏起来后点壁纸带不回来；116（26.6.2）正常。为避免再出现“点桌面应用消失、回不来”，全部设
-  `EnableStandardClickToShowDesktop=false` 并以 `killall WindowManager` 立即生效；127 上测试改动的 `HideDesktop` 已恢复。
-
-### 变更
-
-- 顶栏视觉精修（参考 Modern Web Guidance 的菜单/工具栏建议）：下拉触发器文字 13.5px、
-  尾部小三角缩为 8.5px 弱色（不再用 14px 的 ▼）；菜单项统一 32px 高、圆角 8、浅灰悬停底；
-  分组标题小号弱色；显示项改为「左侧固定勾选列 + 标签 + 右侧弱色提示（等比缩放 / 1:1 · 可滚动 / 12 Mbps）」，
-  去掉「（等比缩放）」「标准 · 12 Mbps」这类挤在标签里的说明。
 - 顶栏按钮精简（原本 6 个按钮随功能增加越来越挤）：
   - **「显示：适应窗口 / 实际像素 ▼」** 下拉菜单：显示模式（适应窗口 / 实际像素 1:1）与画质档位（标准 / 高清 / 超清），当前项自绘对勾
   - **「更多 ▼」** 菜单：诊断、更新 Mac 端、初始化这台 Mac（未连接时）
   - 常驻按钮只留「详细信息」与「📁 文件」；以后新增档位/操作只加菜单项，顶栏不再变长
+- 顶栏视觉精修（参考 Modern Web Guidance 的菜单/工具栏建议）：下拉触发器文字 13.5px、
+  尾部小三角缩为 8.5px 弱色（不再用 14px 的 ▼）；菜单项统一 32px 高、圆角 8、浅灰悬停底；
+  分组标题小号弱色；显示项改为「左侧固定勾选列 + 标签 + 右侧弱色提示（等比缩放 / 1:1 · 可滚动 / 12 Mbps）」，
+  去掉「（等比缩放）」「标准 · 12 Mbps」这类挤在标签里的说明。
 - 下拉箭头改用字体里有的 ▼（▾ 会显示成方框）；对勾用线条自绘（✓ 在界面字体里缺字形）
+- 13 台 Mac 重新统一关闭「点按墙纸以显示桌面」：实测 127（macOS 26.6.1）上该功能坏的——点壁纸既不隐藏也不恢复，
+  应用藏起来后点壁纸带不回来；116（26.6.2）正常。为避免再出现“点桌面应用消失、回不来”，全部设
+  `EnableStandardClickToShowDesktop=false` 并以 `killall WindowManager` 立即生效；127 上测试改动的 `HideDesktop` 已恢复。
 
 ## [0.2.11] - 2026-12-18
 
@@ -178,6 +175,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.2.12]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.12
 [0.2.11]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.11
 [0.2.10]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.10
 [0.2.9]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.9
