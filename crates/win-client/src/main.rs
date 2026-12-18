@@ -1384,166 +1384,187 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(12, 12)),
             )
             .show(ctx, |ui| {
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("设备").size(12.5).color(TEXT_WEAK));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(self.book.hosts.len().to_string())
-                                .size(12.0)
-                                .color(TEXT_WEAK),
-                        );
-                    });
-                });
-                ui.add_space(6.0);
-                // 设备多了以后靠搜索定位；输入即过滤，不需要按钮。
-                let search_response = ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("搜索名称或地址")
-                        .background_color(FIELD_BG)
-                        .text_color(TEXT_MAIN)
-                        .desired_width(f32::INFINITY)
-                        .margin(egui::Margin::symmetric(9, 7)),
-                );
-                // Ctrl+F 聚焦搜索框；Esc 清空并退出输入。
-                if self.focus_search {
-                    search_response.request_focus();
-                    self.focus_search = false;
-                }
-                let search_focused = search_response.has_focus();
-                if search_focused && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    self.search.clear();
-                    search_response.surrender_focus();
-                }
-
-                // 先算出可见项，键盘上下键只在可见项之间移动。
-                let keyword = self.search.trim().to_lowercase();
-                let visible: Vec<usize> = self
-                    .book
-                    .hosts
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, host)| {
-                        keyword.is_empty()
-                            || format!(
-                                "{} {} {}",
-                                host.name.to_lowercase(),
-                                host.addr.to_lowercase(),
-                                host.username.to_lowercase()
-                            )
-                            .contains(&keyword)
-                    })
-                    .map(|(index, _)| index)
-                    .collect();
-
-                // 选中项被过滤掉时必须清掉，否则回车会连到看不见的设备。
-                if self
-                    .selected
-                    .is_some_and(|current| !visible.contains(&current))
-                {
-                    self.selected = None;
-                }
-
-                let mut keyboard_connect = None;
-                let (down, up, enter) = ui.input(|i| {
-                    (
-                        i.key_pressed(egui::Key::ArrowDown),
-                        i.key_pressed(egui::Key::ArrowUp),
-                        i.key_pressed(egui::Key::Enter),
-                    )
-                });
-                // 搜索框里按上下键：把焦点交给列表，后续按键才由列表处理。
-                if search_focused && (down || up) {
-                    search_response.surrender_focus();
-                }
-                if down || up {
-                    let position = self
-                        .selected
-                        .and_then(|current| visible.iter().position(|&index| index == current));
-                    let next = match (position, down) {
-                        (Some(at), true) => Some((at + 1).min(visible.len().saturating_sub(1))),
-                        (Some(at), false) => Some(at.saturating_sub(1)),
-                        (None, true) => Some(0),
-                        (None, false) => visible.len().checked_sub(1),
-                    };
-                    if let Some(at) = next {
-                        self.selected = visible.get(at).copied();
-                    }
-                } else if enter && !search_focused && !self.addr_focused {
-                    // 搜索框聚焦时不接管 Enter：中文输入法用它确认候选词；
-                    // 地址框聚焦时同理——那次回车属于“连接输入的地址”。
-                    if let Some(index) = self.selected {
-                        keyboard_connect = Some(index);
-                    }
-                }
-
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let mut connect = keyboard_connect;
-                    let mut edit = None;
-                    let mut remove = None;
-                    let mut matched = 0usize;
-                    for index in visible.iter().copied() {
-                        let Some(host) = self.book.hosts.get(index) else {
-                            continue;
-                        };
-                        matched += 1;
-                        let selected = self.selected == Some(index);
-                        let response = host_row(ui, host, selected);
+                // 底部常显客户端版本：不发连接也能核对；其余内容在它上方。
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "客户端 v{} · 协议 v{}",
+                            env!("CARGO_PKG_VERSION"),
+                            proto::PROTOCOL_VERSION
+                        ))
+                        .size(11.5)
+                        .color(TEXT_WEAK),
+                    );
+                    ui.add_space(2.0);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.add_space(2.0);
-                        if response.clicked() {
-                            self.selected = Some(index);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("设备").size(12.5).color(TEXT_WEAK));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(self.book.hosts.len().to_string())
+                                            .size(12.0)
+                                            .color(TEXT_WEAK),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+                        // 设备多了以后靠搜索定位；输入即过滤，不需要按钮。
+                        let search_response = ui.add(
+                            egui::TextEdit::singleline(&mut self.search)
+                                .hint_text("搜索名称或地址")
+                                .background_color(FIELD_BG)
+                                .text_color(TEXT_MAIN)
+                                .desired_width(f32::INFINITY)
+                                .margin(egui::Margin::symmetric(9, 7)),
+                        );
+                        // Ctrl+F 聚焦搜索框；Esc 清空并退出输入。
+                        if self.focus_search {
+                            search_response.request_focus();
+                            self.focus_search = false;
                         }
-                        if response.double_clicked() {
-                            connect = Some(index);
+                        let search_focused = search_response.has_focus();
+                        if search_focused && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.search.clear();
+                            search_response.surrender_focus();
                         }
-                        response.context_menu(|ui| {
-                            style_menu(ui);
-                            if menu_item(ui, "连接", false).clicked() {
-                                connect = Some(index);
-                                ui.close_menu();
+
+                        // 先算出可见项，键盘上下键只在可见项之间移动。
+                        let keyword = self.search.trim().to_lowercase();
+                        let visible: Vec<usize> = self
+                            .book
+                            .hosts
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, host)| {
+                                keyword.is_empty()
+                                    || format!(
+                                        "{} {} {}",
+                                        host.name.to_lowercase(),
+                                        host.addr.to_lowercase(),
+                                        host.username.to_lowercase()
+                                    )
+                                    .contains(&keyword)
+                            })
+                            .map(|(index, _)| index)
+                            .collect();
+
+                        // 选中项被过滤掉时必须清掉，否则回车会连到看不见的设备。
+                        if self
+                            .selected
+                            .is_some_and(|current| !visible.contains(&current))
+                        {
+                            self.selected = None;
+                        }
+
+                        let mut keyboard_connect = None;
+                        let (down, up, enter) = ui.input(|i| {
+                            (
+                                i.key_pressed(egui::Key::ArrowDown),
+                                i.key_pressed(egui::Key::ArrowUp),
+                                i.key_pressed(egui::Key::Enter),
+                            )
+                        });
+                        // 搜索框里按上下键：把焦点交给列表，后续按键才由列表处理。
+                        if search_focused && (down || up) {
+                            search_response.surrender_focus();
+                        }
+                        if down || up {
+                            let position = self.selected.and_then(|current| {
+                                visible.iter().position(|&index| index == current)
+                            });
+                            let next = match (position, down) {
+                                (Some(at), true) => {
+                                    Some((at + 1).min(visible.len().saturating_sub(1)))
+                                }
+                                (Some(at), false) => Some(at.saturating_sub(1)),
+                                (None, true) => Some(0),
+                                (None, false) => visible.len().checked_sub(1),
+                            };
+                            if let Some(at) = next {
+                                self.selected = visible.get(at).copied();
                             }
-                            if menu_item(ui, "编辑", false).clicked() {
-                                edit = Some(index);
-                                ui.close_menu();
+                        } else if enter && !search_focused && !self.addr_focused {
+                            // 搜索框聚焦时不接管 Enter：中文输入法用它确认候选词；
+                            // 地址框聚焦时同理——那次回车属于“连接输入的地址”。
+                            if let Some(index) = self.selected {
+                                keyboard_connect = Some(index);
                             }
-                            ui.separator();
-                            if menu_item(ui, "删除", true).clicked() {
-                                remove = Some(index);
-                                ui.close_menu();
+                        }
+
+                        ui.add_space(8.0);
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            let mut connect = keyboard_connect;
+                            let mut edit = None;
+                            let mut remove = None;
+                            let mut matched = 0usize;
+                            for index in visible.iter().copied() {
+                                let Some(host) = self.book.hosts.get(index) else {
+                                    continue;
+                                };
+                                matched += 1;
+                                let selected = self.selected == Some(index);
+                                let response = host_row(ui, host, selected);
+                                ui.add_space(2.0);
+                                if response.clicked() {
+                                    self.selected = Some(index);
+                                }
+                                if response.double_clicked() {
+                                    connect = Some(index);
+                                }
+                                response.context_menu(|ui| {
+                                    style_menu(ui);
+                                    if menu_item(ui, "连接", false).clicked() {
+                                        connect = Some(index);
+                                        ui.close_menu();
+                                    }
+                                    if menu_item(ui, "编辑", false).clicked() {
+                                        edit = Some(index);
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if menu_item(ui, "删除", true).clicked() {
+                                        remove = Some(index);
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                            if let Some(index) = connect {
+                                self.start_host(index);
+                            }
+                            if let Some(index) = edit {
+                                if let Some(host) = self.book.hosts.get(index) {
+                                    self.dialog = Some(Dialog::Edit {
+                                        index: Some(index),
+                                        name: host.name.clone(),
+                                        addr: host.display_addr(),
+                                        username: host.username.clone(),
+                                        password: host_password(host),
+                                        remember: host.remember_password,
+                                    });
+                                }
+                            }
+                            if let Some(index) = remove {
+                                if let Some(host) = self.book.hosts.get(index) {
+                                    let _ = secrets::delete(&host.addr);
+                                }
+                                self.book.remove(index);
+                                let _ = self.book.save();
+                                self.selected = None;
+                            }
+                            if self.book.hosts.is_empty() {
+                                ui.add_space(12.0);
+                                ui.weak("还没有设备。点上方「+ 添加」，或直接输入地址连接。");
+                            } else if matched == 0 {
+                                ui.add_space(12.0);
+                                ui.weak("没有匹配的设备。");
                             }
                         });
-                    }
-                    if let Some(index) = connect {
-                        self.start_host(index);
-                    }
-                    if let Some(index) = edit {
-                        if let Some(host) = self.book.hosts.get(index) {
-                            self.dialog = Some(Dialog::Edit {
-                                index: Some(index),
-                                name: host.name.clone(),
-                                addr: host.display_addr(),
-                                username: host.username.clone(),
-                                password: host_password(host),
-                                remember: host.remember_password,
-                            });
-                        }
-                    }
-                    if let Some(index) = remove {
-                        if let Some(host) = self.book.hosts.get(index) {
-                            let _ = secrets::delete(&host.addr);
-                        }
-                        self.book.remove(index);
-                        let _ = self.book.save();
-                        self.selected = None;
-                    }
-                    if self.book.hosts.is_empty() {
-                        ui.add_space(12.0);
-                        ui.weak("还没有设备。点上方「+ 添加」，或直接输入地址连接。");
-                    } else if matched == 0 {
-                        ui.add_space(12.0);
-                        ui.weak("没有匹配的设备。");
-                    }
+                    });
                 });
             });
 
@@ -4357,7 +4378,7 @@ fn main() -> Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([900.0, 600.0])
-        .with_title("WinMacRemote");
+        .with_title(format!("WinMacRemote v{}", env!("CARGO_PKG_VERSION")));
     // 窗口/任务栏图标与 exe 图标一致；PNG 解析失败时退回系统默认图标。
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/app.png")) {
         viewport = viewport.with_icon(icon);

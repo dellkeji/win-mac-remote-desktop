@@ -10,6 +10,7 @@
   - 客户端读取 `Welcome.agent_version`；与本机版本不一致时顶栏显示琥珀色胶囊「Mac 端 vX.Y.Z」（悬停说明，点击可走「更新 Mac 端」）
   - 「更多」菜单顶部常显「客户端 vX · Mac 端 vY」；「详细信息」浮层显示「客户端 / Mac 端 / 协议」版本行
   - 客户端 Hello 的 `client_name` 带上版本（`win-client/0.3.1`，不改协议格式）；Mac 端日志打印自身版本与对端 Hello
+  - 不连接也能看客户端版本：地址簿左栏底部常显「客户端 v0.3.1 · 协议 v3」，窗口标题为「WinMacRemote v0.3.1」
   - 客户端 `--version`、Mac 端 `remote-agent --version` 可查版本与协议号
   - `scripts/build.sh` 构建前校验 `Cargo.toml` 版本 = CHANGELOG 最新版本，防止再脱节
 
