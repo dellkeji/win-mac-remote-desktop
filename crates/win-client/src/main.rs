@@ -651,11 +651,11 @@ impl App {
                     match finished {
                         Ok(message) => ui.colored_label(
                             egui::Color32::from_rgb(32, 150, 86),
-                            format!("✓ {message}"),
+                            format!("完成：{message}"),
                         ),
                         Err(error) => ui.colored_label(
                             egui::Color32::from_rgb(198, 62, 62),
-                            format!("✗ {error}"),
+                            format!("失败：{error}"),
                         ),
                     };
                 }
@@ -663,11 +663,12 @@ impl App {
                 ui.horizontal(|ui| {
                     if !running {
                         // 只有初始化需要"仍然连接"；诊断只读，更新会自动重连。
-                        if provision.kind == ProvisionKind::Init && ui.button("仍然连接").clicked()
+                        if provision.kind == ProvisionKind::Init
+                            && ui.add(secondary_button("仍然连接")).clicked()
                         {
                             connect_anyway = true;
                         }
-                        if ui.button("关闭").clicked() {
+                        if ui.add(ghost_button("关闭")).clicked() {
                             dismiss = true;
                         }
                     }
@@ -1274,7 +1275,7 @@ impl App {
                                 .color(TEXT_MAIN),
                         );
                         ui.label(
-                            egui::RichText::new("端口可省略，默认 40443 · 回车直接连接")
+                            egui::RichText::new("端口默认 40443，回车连接")
                                 .size(11.5)
                                 .color(TEXT_WEAK),
                         );
@@ -1356,7 +1357,7 @@ impl App {
                     if error.contains("握手") || error.contains("连接失败") {
                         ui.horizontal(|ui| {
                             ui.weak("如果是新电脑第一次连这台 Mac，需要在 Mac 上授权本机指纹：");
-                            if ui.button("查看本机指纹").clicked() {
+                            if ui.add(secondary_button("查看本机指纹")).clicked() {
                                 self.show_fingerprint = true;
                             }
                         });
@@ -1479,7 +1480,7 @@ impl App {
                         matched += 1;
                         let selected = self.selected == Some(index);
                         let response = host_row(ui, host, selected);
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
                         if response.clicked() {
                             self.selected = Some(index);
                         }
@@ -1537,46 +1538,80 @@ impl App {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(64.0);
-                egui::Frame::NONE
-                    .fill(CARD_BG)
-                    .corner_radius(14)
-                    .inner_margin(egui::Margin::same(28))
-                    .show(ui, |ui| {
-                        ui.set_max_width(520.0);
-                        ui.label(
-                            egui::RichText::new("连接一台 Mac")
-                                .size(19.0)
-                                .strong()
-                                .color(TEXT_MAIN),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new("在左侧选择一台设备双击连接，或在上方输入地址。")
-                                .color(TEXT_WEAK),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "首次连接会记住这台 Mac 的证书指纹，之后指纹变化会拒绝连接。",
-                            )
-                            .size(12.5)
-                            .color(TEXT_WEAK),
-                        );
-                    });
-                ui.add_space(20.0);
-                if let Some(host) = self.selected.and_then(|index| self.book.hosts.get(index)) {
-                    ui.label(format!(
-                        "已选择：{}（{}）",
-                        host.label(),
-                        host.display_addr()
-                    ));
-                    if ui.button("连接这台机器").clicked() {
-                        self.start_host(self.selected.unwrap_or(0));
+            let mut connect_selected = false;
+            if let Some(host) = self.selected.and_then(|index| self.book.hosts.get(index)) {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(56.0);
+                    egui::Frame::NONE
+                        .fill(CARD_BG)
+                        .corner_radius(12)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                        .inner_margin(egui::Margin::same(22))
+                        .show(ui, |ui| {
+                            ui.set_width(360.0);
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.label(
+                                    egui::RichText::new(host.label())
+                                        .size(17.0)
+                                        .strong()
+                                        .color(TEXT_MAIN),
+                                );
+                                ui.add_space(12.0);
+                                detail_line(ui, "地址", &host.display_addr());
+                                detail_line(
+                                    ui,
+                                    "用户名",
+                                    if host.username.trim().is_empty() {
+                                        "—"
+                                    } else {
+                                        host.username.trim()
+                                    },
+                                );
+                                detail_line(
+                                    ui,
+                                    "状态",
+                                    if host.initialized {
+                                        "已初始化"
+                                    } else {
+                                        "首次连接前会用 SSH 初始化"
+                                    },
+                                );
+                                ui.add_space(16.0);
+                                let row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(row_w, 32.0),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.add(primary_button("连接")).clicked() {
+                                            connect_selected = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                });
+                if connect_selected {
+                    if let Some(index) = self.selected {
+                        self.start_host(index);
                     }
                 }
-            });
+            } else {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(120.0);
+                    ui.label(
+                        egui::RichText::new("选择一台 Mac")
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT_MAIN),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("从左侧选一台设备，或在上方输入地址后回车连接。")
+                            .size(13.0)
+                            .color(TEXT_WEAK),
+                    );
+                });
+            }
         });
     }
 
@@ -1596,7 +1631,7 @@ impl App {
 
         egui::TopBottomPanel::top("session_top").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui.add(secondary_button("← 断开")).clicked() {
+                if ui.add(secondary_button("断开")).clicked() {
                     log_line("点击：断开");
                     self.teardown("用户点击断开");
                     return;
@@ -1636,7 +1671,7 @@ impl App {
                         let file_btn_label = if self.file_browser.is_some() {
                             "关闭文件"
                         } else {
-                            "📁 文件"
+                            "文件"
                         };
                         if ui.add(secondary_button(file_btn_label)).clicked() {
                             if self.file_browser.is_some() {
@@ -1922,9 +1957,9 @@ impl App {
                         egui::Color32::from_rgb(235, 238, 244),
                     );
                     let hint = if detail.contains("握手超时") {
-                        "这台 Mac 上可能还没运行 agent。点右上角「初始化这台 Mac」用 SSH 部署。"
+                        "这台 Mac 上可能还没运行 Mac 端服务。可在顶栏「更多 → 初始化这台 Mac」用 SSH 部署。"
                     } else {
-                        "失败会自动重试，也可以点左上角「断开」返回"
+                        "失败后会自动重试；也可以点左上角「断开」返回"
                     };
                     painter.text(
                         card.center() + egui::vec2(0.0, 6.0),
@@ -2409,15 +2444,12 @@ impl App {
                                 } else {
                                     0.0
                                 };
+                                let arrow = if t.upload { "↑" } else { "↓" };
                                 let (icon, color, status) = match &t.result {
                                     None if t.queued => ("…", IOS_SECONDARY, "排队中".to_owned()),
-                                    None => (
-                                        if t.upload { "↑" } else { "↓" },
-                                        IOS_SECONDARY,
-                                        format!("{:.0}%", pct * 100.0),
-                                    ),
-                                    Some(Ok(_)) => ("✓", IOS_GREEN, "完成".to_owned()),
-                                    Some(Err(_)) => ("✗", IOS_RED, "失败".to_owned()),
+                                    None => (arrow, IOS_SECONDARY, format!("{:.0}%", pct * 100.0)),
+                                    Some(Ok(_)) => (arrow, IOS_GREEN, "完成".to_owned()),
+                                    Some(Err(_)) => (arrow, IOS_RED, "失败".to_owned()),
                                 };
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new(icon).size(13.0).color(color));
@@ -3063,87 +3095,78 @@ fn file_row(
     response
 }
 
-/// 设备列表条目：头像圆点 + 名称/地址 + 状态点，选中时强调色描边。
+/// 设备列表条目：名称 + 副行（用户/地址），选中时浅蓝底与强调色文字。
 fn host_row(ui: &mut egui::Ui, host: &hosts::Host, selected: bool) -> egui::Response {
     let width = ui.available_width();
-    let height = 62.0;
+    let height = 52.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
         let fill = if selected {
-            egui::Color32::from_rgb(236, 242, 255)
-        } else if hovered {
-            egui::Color32::from_rgb(244, 246, 250)
+            SELECTED_BG
+        } else if response.hovered() {
+            HOVER_BG
         } else {
-            CARD_BG
+            egui::Color32::TRANSPARENT
         };
         let painter = ui.painter();
-        painter.rect_filled(rect, egui::CornerRadius::same(12), fill);
-        if selected {
-            painter.rect_stroke(
-                rect,
-                egui::CornerRadius::same(12),
-                egui::Stroke::new(1.5_f32, ACCENT),
-                egui::StrokeKind::Inside,
-            );
+        if fill != egui::Color32::TRANSPARENT {
+            painter.rect_filled(rect, egui::CornerRadius::same(8), fill);
         }
 
-        // 头像：名称首字
-        let avatar_center = rect.left_center() + egui::vec2(26.0, 0.0);
-        let avatar_color = if selected {
-            ACCENT
+        // 主行是名称（没填名称时就是地址）；副行只在有信息时出现，避免 IP 重复两遍。
+        let addr = host.display_addr();
+        let title = host.label();
+        let sub = if title == addr {
+            if host.username.trim().is_empty() {
+                String::new()
+            } else {
+                format!("用户 {}", host.username.trim())
+            }
+        } else if host.username.trim().is_empty() {
+            addr.clone()
         } else {
-            egui::Color32::from_rgb(206, 214, 228)
+            format!("{addr} · 用户 {}", host.username.trim())
         };
-        painter.circle_filled(avatar_center, 17.0, avatar_color);
-        let initial = host
-            .label()
-            .chars()
-            .next()
-            .unwrap_or('?')
-            .to_uppercase()
-            .to_string();
+        let text_x = rect.left() + 14.0;
+        let title_color = if selected { ACCENT } else { TEXT_MAIN };
+        let title_y = if sub.is_empty() {
+            rect.center().y
+        } else {
+            rect.center().y - 9.0
+        };
         painter.text(
-            avatar_center,
-            egui::Align2::CENTER_CENTER,
-            initial,
-            egui::FontId::proportional(15.0),
-            if selected {
-                egui::Color32::WHITE
-            } else {
-                egui::Color32::from_rgb(90, 100, 116)
-            },
-        );
-
-        let text_x = rect.left() + 52.0;
-        painter.text(
-            egui::pos2(text_x, rect.center().y - 12.0),
+            egui::pos2(text_x, title_y),
             egui::Align2::LEFT_CENTER,
-            host.label(),
-            egui::FontId::proportional(14.5),
-            if selected { ACCENT } else { TEXT_MAIN },
+            title,
+            egui::FontId::proportional(14.0),
+            title_color,
         );
-        painter.text(
-            egui::pos2(text_x, rect.center().y + 8.0),
-            egui::Align2::LEFT_CENTER,
-            host.display_addr(),
-            egui::FontId::proportional(12.0),
-            TEXT_WEAK,
-        );
-
-        // 状态点：绿色表示已初始化过
-        let dot = egui::pos2(rect.right() - 18.0, rect.center().y);
-        painter.circle_filled(
-            dot,
-            4.0,
-            if host.initialized {
-                egui::Color32::from_rgb(52, 168, 106)
-            } else {
-                egui::Color32::from_rgb(206, 212, 222)
-            },
-        );
+        if !sub.is_empty() {
+            painter.text(
+                egui::pos2(text_x, rect.center().y + 9.0),
+                egui::Align2::LEFT_CENTER,
+                sub,
+                egui::FontId::proportional(12.0),
+                TEXT_WEAK,
+            );
+        }
     }
     response
+}
+
+/// 详情卡里的一行：左侧弱色标签固定宽，右侧值左对齐。
+fn detail_line(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(52.0, 20.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(egui::RichText::new(label).size(12.5).color(TEXT_WEAK));
+            },
+        );
+        ui.label(egui::RichText::new(value).size(13.5).color(TEXT_MAIN));
+    });
+    ui.add_space(4.0);
 }
 
 /// 把 `主机:端口` 解析成套接字地址；主机可以是 IP，也可以是 `.local` 之类的名称。
@@ -3274,7 +3297,9 @@ const IOS_RED: egui::Color32 = egui::Color32::from_rgb(255, 59, 48);
 const CARD_BG: egui::Color32 = egui::Color32::from_rgb(252, 252, 254);
 const BORDER: egui::Color32 = egui::Color32::from_rgb(224, 227, 234);
 const TEXT_MAIN: egui::Color32 = egui::Color32::from_rgb(28, 32, 38);
-const TEXT_WEAK: egui::Color32 = egui::Color32::from_rgb(120, 128, 140);
+const TEXT_WEAK: egui::Color32 = egui::Color32::from_rgb(100, 108, 120);
+const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(244, 246, 249);
+const SELECTED_BG: egui::Color32 = egui::Color32::from_rgb(236, 242, 255);
 
 fn apply_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
@@ -3336,16 +3361,16 @@ fn apply_theme(ctx: &egui::Context) {
     style.text_styles = [
         (
             TextStyle::Heading,
-            FontId::new(21.0, FontFamily::Proportional),
+            FontId::new(19.0, FontFamily::Proportional),
         ),
-        (TextStyle::Body, FontId::new(15.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(13.5, FontFamily::Proportional)),
         (
             TextStyle::Button,
-            FontId::new(15.0, FontFamily::Proportional),
+            FontId::new(13.5, FontFamily::Proportional),
         ),
         (
             TextStyle::Small,
-            FontId::new(12.5, FontFamily::Proportional),
+            FontId::new(12.0, FontFamily::Proportional),
         ),
         (
             TextStyle::Monospace,
@@ -3618,20 +3643,20 @@ impl App {
                 };
                 if modal(ctx, title, 460.0, |ui| {
                     field_label(ui, "名称");
-                    input(ui, &mut name, "例如 工作室 M3");
+                    input(ui, &mut name, "例如：办公室 Mac");
                     ui.add_space(10.0);
                     field_label(ui, "地址");
-                    input(ui, &mut addr, "192.168.1.10");
+                    input(ui, &mut addr, "例如：192.168.1.10");
                     ui.add_space(10.0);
                     field_label(ui, "用户名");
-                    input(ui, &mut username, "Mac 账户名，例如 macuser");
+                    input(ui, &mut username, "例如：macuser");
                     ui.add_space(10.0);
                     field_label(ui, "密码");
                     password_input(ui, &mut password, "Mac 登录密码");
                     ui.add_space(12.0);
                     ui.checkbox(&mut remember, "记住用户名和密码");
                     ui.add_space(16.0);
-                    ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(primary_button("保存")).clicked() {
                             let normalized = hosts::normalize_address(&addr);
                             if let Ok(trimmed) = normalized.clone() {
@@ -3804,6 +3829,10 @@ fn modal(ctx: &egui::Context, title: &str, width: f32, add: impl FnOnce(&mut egu
         )
         .show(ctx, |ui| {
             ui.set_width(width);
+            // Esc 关闭弹窗：不用去够右上角的叉。
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(title)
@@ -4006,27 +4035,35 @@ fn field_label(ui: &mut egui::Ui, text: &str) {
 fn secondary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(
         egui::RichText::new(text.to_owned())
-            .size(14.0)
+            .size(13.5)
             .color(TEXT_MAIN),
     )
     .fill(egui::Color32::TRANSPARENT)
     .stroke(egui::Stroke::new(1.0_f32, BORDER))
     .corner_radius(8)
-    .min_size(egui::vec2(84.0, 32.0))
+    .min_size(egui::vec2(0.0, 32.0))
 }
 
 fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(text.to_owned()).color(egui::Color32::WHITE))
-        .fill(ACCENT)
-        .corner_radius(8)
-        .min_size(egui::vec2(88.0, 32.0))
+    egui::Button::new(
+        egui::RichText::new(text.to_owned())
+            .size(13.5)
+            .color(egui::Color32::WHITE),
+    )
+    .fill(ACCENT)
+    .corner_radius(8)
+    .min_size(egui::vec2(64.0, 32.0))
 }
 
 fn ghost_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(text.to_owned()).color(TEXT_WEAK))
-        .fill(egui::Color32::TRANSPARENT)
-        .corner_radius(8)
-        .min_size(egui::vec2(72.0, 32.0))
+    egui::Button::new(
+        egui::RichText::new(text.to_owned())
+            .size(13.5)
+            .color(TEXT_WEAK),
+    )
+    .fill(egui::Color32::TRANSPARENT)
+    .corner_radius(8)
+    .min_size(egui::vec2(0.0, 32.0))
 }
 
 /// 发布版是 windows 子系统，不带控制台；带参数运行时挂到调用方的控制台，
