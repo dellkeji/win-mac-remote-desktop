@@ -868,6 +868,10 @@ fn apply_input(event: InputEvent, preset: ModifierPreset, held: &mut HeldState) 
         InputEvent::Wheel { dx, dy } => {
             held.commands.send(format!("wheel {dx} {dy}"))?;
         }
+        InputEvent::CapsLock { on } => {
+            held.commands
+                .send(format!("caps {}", if on { 1 } else { 0 }))?;
+        }
     }
     Ok(())
 }

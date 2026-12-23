@@ -3,6 +3,7 @@
 //! 与界面线程通过通道通信；连接代际（generation）用于丢弃上一代的迟到数据。
 
 use anyhow::{bail, Context, Result};
+use eframe::egui;
 use proto::{FrameHeader, Hello, InputEvent, Message, MouseButton, StatusReport, PROTOCOL_VERSION};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -315,9 +316,35 @@ async fn release_remote(
 }
 
 /// 网络线程要用的通道与状态。
+/// 网络线程 → 界面的事件通道：发出事件后主动唤醒界面重绘，界面无需空转轮询。
+#[derive(Clone)]
+pub struct EventSink {
+    tx: mpsc::Sender<NetEvent>,
+    repaint: Option<egui::Context>,
+}
+
+impl EventSink {
+    pub fn new(tx: mpsc::Sender<NetEvent>, repaint: Option<egui::Context>) -> Self {
+        Self { tx, repaint }
+    }
+
+    pub fn send(&self, event: NetEvent) -> Result<(), mpsc::SendError<NetEvent>> {
+        let result = self.tx.send(event);
+        self.wake();
+        result
+    }
+
+    /// 唤醒界面重绘（例如收到一帧视频但没有控制事件时）。
+    pub fn wake(&self) {
+        if let Some(ctx) = &self.repaint {
+            ctx.request_repaint();
+        }
+    }
+}
+
 pub struct NetworkIo {
     pub frames: mpsc::Sender<ReceivedFrame>,
-    pub events: mpsc::Sender<NetEvent>,
+    pub events: EventSink,
     pub input: tokio::sync::mpsc::UnboundedReceiver<Outgoing>,
     pub file_ops: tokio::sync::mpsc::UnboundedReceiver<FileOp>,
     pub shutdown: tokio::sync::oneshot::Receiver<()>,
@@ -571,6 +598,7 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                                             if io.frames.send(ReceivedFrame { generation, header, payload }).is_err() {
                                                 break "窗口已关闭".to_owned();
                                             }
+                                            io.events.wake();
                                         }
                                         proto::FrameKind::Audio => {
                                             if status == StatusReport::Ok {

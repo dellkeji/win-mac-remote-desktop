@@ -2,10 +2,9 @@
 //!
 //! 结果与进度通过 `NetEvent` 回报给界面；失败统一变成 `FileError`。
 
-use crate::net::{FileOp, NetEvent};
+use crate::net::{EventSink, FileOp, NetEvent};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use transport::files as fileproto;
@@ -35,7 +34,7 @@ impl Drop for DoneGuard {
 /// 在当前连接上异步执行一次文件操作。
 pub fn spawn(
     conn: quinn::Connection,
-    events: mpsc::Sender<NetEvent>,
+    events: EventSink,
     op: FileOp,
     done: tokio::sync::mpsc::UnboundedSender<()>,
 ) {
@@ -51,7 +50,7 @@ pub fn spawn(
     });
 }
 
-async fn run(conn: &quinn::Connection, events: &mpsc::Sender<NetEvent>, op: FileOp) -> Result<()> {
+async fn run(conn: &quinn::Connection, events: &EventSink, op: FileOp) -> Result<()> {
     match op {
         FileOp::List { id, path } => {
             let entries = list(conn, &path).await?;
@@ -78,7 +77,7 @@ async fn run(conn: &quinn::Connection, events: &mpsc::Sender<NetEvent>, op: File
 }
 
 /// 带节流的进度回调；最后一块（done == total）一定会发出。
-fn throttled(id: u64, events: &mpsc::Sender<NetEvent>) -> impl FnMut(u64, u64) + '_ {
+fn throttled(id: u64, events: &EventSink) -> impl FnMut(u64, u64) + '_ {
     let mut last: Option<Instant> = None;
     move |done, total| {
         let due = last.is_none_or(|at| at.elapsed() >= PROGRESS_INTERVAL);

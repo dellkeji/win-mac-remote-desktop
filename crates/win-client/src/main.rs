@@ -212,6 +212,8 @@ struct SessionView {
     pending_press: Option<(Instant, usize)>,
     /// 每个按键最后一次发出“按下”的时刻：保证按下和松开之间至少隔一小会儿。
     press_sent_at: [Option<Instant>; 3],
+    /// 上次同步给 Mac 的 CapsLock 状态；None = 本代连接还没同步过。
+    caps_on: Option<bool>,
 }
 
 struct Stats {
@@ -254,6 +256,7 @@ impl Default for SessionView {
             use_nearest: false,
             pending_press: None,
             press_sent_at: [None; 3],
+            caps_on: None,
             stats: Stats::default(),
         }
     }
@@ -405,6 +408,8 @@ struct App {
     was_focused: bool,
     /// 滚轮方向：false = Mac 风格（自然，默认）；true = Windows 风格（反向）。
     wheel_windows: bool,
+    /// 界面上下文：网络线程用它按需唤醒重绘。
+    egui_ctx: egui::Context,
 }
 
 impl App {
@@ -470,6 +475,7 @@ impl App {
             restart_force: false,
             was_focused: true,
             wheel_windows: hosts::Settings::load().wheel_windows,
+            egui_ctx: cc.egui_ctx.clone(),
         };
         // --audio-dump：开启录制。没有输出设备时 AudioSink 不存在，收不到音频。
         if app.audio_dump.is_some() {
@@ -740,7 +746,7 @@ impl App {
         };
         let io = NetworkIo {
             frames: frame_tx,
-            events: event_tx,
+            events: net::EventSink::new(event_tx, Some(self.egui_ctx.clone())),
             input: input_rx,
             file_ops: file_ops_rx,
             shutdown: {
@@ -2885,6 +2891,13 @@ impl App {
             }
         }
 
+        // CapsLock：egui 不派发该键事件；直接读 Windows 大写锁状态，首次/变化时按绝对状态同步给 Mac。
+        let caps = caps_lock_on();
+        if session.caps_on != Some(caps) {
+            session.caps_on = Some(caps);
+            net.send_input(&mut session.sent, InputEvent::CapsLock { on: caps });
+        }
+
         // 鼠标位置：指针在文件面板里时不算——面板盖在画面上，否则滚轮/点击会漏给 Mac。
         let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|pos| {
             !self
@@ -3610,7 +3623,9 @@ impl eframe::App for App {
             // 文件面板在 session_ui 内部、中央面板之前绘制，保证画面让出面板占用的空间。
             self.session_ui(ctx);
             self.sync_clipboard();
-            ctx.request_repaint();
+            // 新帧/事件由网络线程 request_repaint 唤醒；这里只保留低频定时刷新
+            //（统计数字与剪贴板 400ms 轮询），空闲时不再空转烧 CPU。
+            ctx.request_repaint_after(Duration::from_millis(250));
         } else {
             self.session = None;
             self.book_ui(ctx, frame);
@@ -4152,6 +4167,22 @@ fn menu_check_item(
         }
     }
     response
+}
+
+/// Windows 的大写锁定是否开启（GetKeyState 低 bit 为切换状态）。
+#[cfg(windows)]
+fn caps_lock_on() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetKeyState(vkey: i32) -> i16;
+    }
+    // VK_CAPITAL = 0x14
+    unsafe { (GetKeyState(0x14) & 0x0001) != 0 }
+}
+
+#[cfg(not(windows))]
+fn caps_lock_on() -> bool {
+    false
 }
 
 /// 把 egui 的滚轮增量换算成发给 Mac 的 Wheel 事件。

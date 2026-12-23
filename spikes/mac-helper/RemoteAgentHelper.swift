@@ -14,6 +14,7 @@
 //   move <x> <y>                移动鼠标（屏幕像素坐标）
 //   click/rclick/mclick <0|1>    左/右/中键按下/抬起
 //   wheel <dx> <dy>             滚轮（像素单位）
+//   caps <0|1>                  绝对设置 CapsLock 开关（与当前不同才注入一次）
 //   keyframe                    下一帧强制关键帧
 //   quit                        退出
 
@@ -431,6 +432,45 @@ private func postWheel(dx: Int32, dy: Int32) {
         scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
         wheel1: dy, wheel2: dx, wheel3: 0
     )?.post(tap: .cghidEventTap)
+}
+
+/// CapsLock 键被系统绑定为“切换输入法”时：alphaShift 不变但输入法会切换。
+/// 记下有一次按键没体现在大写状态上，下次把目标设为关时补发一次按键切回原输入法。
+private var capsSwitchedInputSource = false
+
+/// 绝对设置 CapsLock：当前大写状态与目标不同才按一次 CapsLock 键（IOHIDPostEvent）。
+/// CGEvent 合成 CapsLock 实测无效（macOS 26），统一走 VDPostCapsLock。
+private func setCapsLock(_ on: Bool) {
+    func state() -> Bool {
+        CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+    }
+    let before = state()
+    if on {
+        guard !before else {
+            capsSwitchedInputSource = false
+            return
+        }
+        let posted = VDPostCapsLock()
+        usleep(80_000)
+        if state() {
+            capsSwitchedInputSource = false
+            log("CapsLock 已打开（大写锁定生效）")
+        } else {
+            capsSwitchedInputSource = true
+            log("CapsLock 设为开但大写状态未变（投递\(posted ? "成功" : "失败")）：这台 Mac 的 CapsLock 可能是切换输入法；如需大写锁定请在键盘设置里关闭该映射")
+        }
+    } else if before {
+        let posted = VDPostCapsLock()
+        usleep(80_000)
+        capsSwitchedInputSource = false
+        log("CapsLock 关闭\(state() ? "失败" : "成功")（投递\(posted ? "成功" : "失败")）")
+    } else if capsSwitchedInputSource {
+        // 上次“开”被系统当成输入法切换，这次“关”补一次按键切回原输入法。
+        let posted = VDPostCapsLock()
+        usleep(80_000)
+        capsSwitchedInputSource = false
+        log("CapsLock 目标关：切回原输入法（投递\(posted ? "成功" : "失败")）")
+    }
 }
 
 // MARK: - 主流程
@@ -890,6 +930,9 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         case "wheel":
             guard parts.count >= 3, let dx = Int32(parts[1]), let dy = Int32(parts[2]) else { return }
             postWheel(dx: dx, dy: dy)
+        case "caps":
+            guard parts.count >= 2, let on = Int(parts[1]) else { return }
+            setCapsLock(on != 0)
         case "clip":
             guard parts.count >= 2, let data = Data(base64Encoded: parts[1]),
                 let text = String(data: data, encoding: .utf8)

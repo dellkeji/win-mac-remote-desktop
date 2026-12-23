@@ -16,6 +16,11 @@
 // - 每块新显示器会在 /Library/ColorSync/Profiles/Displays 留一个 ICC 文件，名字要稳定
 
 #include <unistd.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/hidsystem/event_status_driver.h>
+#include <IOKit/hidsystem/ev_keymap.h>
+#include <IOKit/hidsystem/IOHIDLib.h>
+#include <IOKit/hidsystem/IOHIDParameter.h>
 #import "VirtualDisplay.h"
 
 #import <CoreGraphics/CoreGraphics.h>
@@ -126,4 +131,34 @@ uint32_t VDCreateDisplay(const char *name, int width, int height, bool hiDPI, in
 
 void VDDestroyDisplay(void) {
     gDisplay = nil;  // ARC 下最后一个强引用消失即释放
+}
+
+
+bool VDPostCapsLock(void) {
+    // 打开 IOHIDSystem 的参数连接，再用 IOHIDPostEvent 投递“系统定义”的 Caps Lock 键事件。
+    // 只投递成功还不够：调用方需要自己读回 CapsLock 状态确认。
+    io_service_t service = IOServiceGetMatchingService(
+        kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass));
+    if (!service) {
+        return false;
+    }
+    io_connect_t connect = 0;
+    kern_return_t kr = IOServiceOpen(
+        service, mach_task_self(), kIOHIDParamConnectType, &connect);
+    IOObjectRelease(service);
+    if (kr != KERN_SUCCESS) {
+        return false;
+    }
+    NXEventData event = {0};
+    IOGPoint location = {0, 0};
+    event.compound.subType = NX_SUBTYPE_AUX_CONTROL_BUTTONS;
+    event.compound.misc.L[0] = (NX_KEYTYPE_CAPS_LOCK << 16) | (NX_KEYDOWN << 8);
+    kr = IOHIDPostEvent(connect, NX_SYSDEFINED, location, &event, kNXEventDataVersion, 0, FALSE);
+    usleep(30 * 1000);
+    event.compound.misc.L[0] = (NX_KEYTYPE_CAPS_LOCK << 16) | (NX_KEYUP << 8);
+    kern_return_t kr2 =
+        IOHIDPostEvent(connect, NX_SYSDEFINED, location, &event, kNXEventDataVersion, 0, FALSE);
+    usleep(30 * 1000);
+    IOServiceClose(connect);
+    return kr == KERN_SUCCESS && kr2 == KERN_SUCCESS;
 }

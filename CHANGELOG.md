@@ -2,6 +2,31 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.2] - 2026-12-23
+
+### 修复
+
+- **会话空闲 CPU 占满一个核心**：客户端在连接状态下每帧无条件 `request_repaint()` 空转（实测空闲 102%）。
+  改为事件驱动：网络线程发出视频帧/状态/文件进度事件时 `request_repaint()`，界面只保留 250ms 低频定时刷新
+  （统计数字与 400ms 剪贴板轮询）；空闲 CPU 实测 102% → 1.8%。
+- **稳定性验证与修复记录**（`docs/plans/2026-12-23-stability-verification.md`）：
+  - `kill -9` agent+helper：<1s 由 launchd 拉起（新 pid），客户端自动重连并恢复画面
+  - LaunchAgent `bootout`/`bootstrap`（模拟登录加载，RunAtLoad/KeepAlive）：正常起服务并拉起助手
+  - 双客户端并发（2 路 1920×1080）：均正常出图，agent 6% CPU / RSS 30MB，helper 41MB
+  - 10 分钟连接浸泡采样：RSS 稳定（agent 30MB / helper 41MB），无断线/错误
+  - 其余 13 台 Mac 已升级到 0.3.1（127 为旧进程残留，已重启；现全部 14 台统一版本）
+
+### 新增
+
+- **大写锁定（CapsLock）同步**（协议 v4）：egui 不派发 CapsLock 事件，客户端改用 `GetKeyState(VK_CAPITAL)`
+  轮询 Windows 大写锁状态，连接首帧与每次变化按**绝对开关**发送 `InputEvent::CapsLock{on}` → agent → 助手。
+  助手实测发现 CGEvent 合成 CapsLock 在 macOS 26 无效（多种 flags/source/flagsChanged 均无效）、`IOHIDSetModifierLockState` 也无效，
+  改用 `IOHIDPostEvent(NX_SYSDEFINED, NX_KEYTYPE_CAPS_LOCK)`（C 层 `VDPostCapsLock`）作为真实 CapsLock 按键；
+  按 `combinedSessionState` 的 `maskAlphaShift` 决定是否发送并读回结果写日志。
+  若系统把 CapsLock 绑定为“切换输入法”（macOS 中文输入法默认），按键会切换中/英输入法而不是大写锁：
+  助手记住这次切了输入法，Windows 侧再按一次（目标关）时补发一次按键切回原输入法；需要大写锁定时请在 Mac 输入法设置里关闭该映射。
+  `PROTOCOL_VERSION` 3→4（旧 0.3.1 客户端与 0.3.2 Mac 端互不兼容，需同时更新；14 台 Mac 已全部部署 0.3.2 并验签）。
+
 ## [0.3.1] - 2026-12-18
 
 ### 新增
@@ -218,6 +243,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.3.2]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.2
 [0.3.1]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.1
 [0.3.0]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.0
 [0.2.12]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.2.12

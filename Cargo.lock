@@ -2021,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "keymap"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "keyring"
@@ -2131,7 +2131,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "mac-agent"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "base64",
@@ -3089,7 +3089,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "proto"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "pxfm"
@@ -4191,7 +4191,7 @@ dependencies = [
 
 [[package]]
 name = "transport"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "proto",
@@ -4560,7 +4560,7 @@ dependencies = [
 
 [[package]]
 name = "win-client"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "arboard",

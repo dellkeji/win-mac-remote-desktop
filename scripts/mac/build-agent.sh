@@ -192,7 +192,7 @@ swiftc -O -parse-as-library \
   "$WORK/VirtualDisplay.o" \
   -o "$STAGE_APP/Contents/MacOS/remote-agent-helper" \
   -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox \
-  -framework CoreMedia -framework CoreVideo -framework CoreGraphics
+  -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework IOKit
 
 # 统一产出 universal 包（arm64 + x86_64）：Swift 助手与 Rust 主进程都做 fat 二进制。
 # 缺 x86_64 标准库时直接失败，避免无意中产出只有 arm64 的包（Intel Mac 会起不来）。
@@ -210,7 +210,7 @@ swiftc -O -parse-as-library -target x86_64-apple-macos14.0 \
   "$WORK/VirtualDisplay-x86_64.o" \
   -o "$WORK/remote-agent-helper-x86_64" \
   -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox \
-  -framework CoreMedia -framework CoreVideo -framework CoreGraphics
+  -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework IOKit
 lipo -create "$STAGE_APP/Contents/MacOS/remote-agent-helper" \
   "$WORK/remote-agent-helper-x86_64" \
   -output "$STAGE_APP/Contents/MacOS/remote-agent-helper"

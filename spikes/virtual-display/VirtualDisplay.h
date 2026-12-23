@@ -13,4 +13,8 @@ void VDDestroyDisplay(void);
 /// 最近一次错误的可读描述（静态字符串，不需要释放）。
 const char *VDLastError(void);
 
+/// 切换一次 CapsLock（通过 IOHIDPostEvent 投递 NX_SYSDEFINED 的 Caps Lock 键事件）。
+/// CGEvent 无法合成 CapsLock 状态变化，必须走这条 HID 系统事件路径。返回是否投递成功。
+bool VDPostCapsLock(void);
+
 #endif /* VirtualDisplay_h */

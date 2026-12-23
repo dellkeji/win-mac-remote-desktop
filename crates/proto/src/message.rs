@@ -4,7 +4,7 @@ use crate::wire::{DecodeError, Reader, Writer};
 use std::fmt;
 
 /// 当前协议版本。字段含义变化时必须递增。
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// 单条控制消息的硬上限，防止异常长度耗尽内存。
 pub const MAX_MESSAGE_SIZE: usize = 8 * 1024 * 1024;
@@ -208,6 +208,10 @@ pub enum InputEvent {
         dx: i32,
         dy: i32,
     },
+    /// 绝对设置 CapsLock 状态（Windows 大写锁开/关同步到 Mac）。
+    CapsLock {
+        on: bool,
+    },
 }
 
 /// 画质设置。
@@ -296,6 +300,7 @@ const INPUT_KEY: u8 = 1;
 const INPUT_MOUSE_MOVE: u8 = 2;
 const INPUT_MOUSE_BUTTON: u8 = 3;
 const INPUT_WHEEL: u8 = 4;
+const INPUT_CAPS_LOCK: u8 = 5;
 
 impl Message {
     /// 编码成一条完整消息（含标签）。
@@ -349,6 +354,10 @@ impl Message {
                         w.put_u8(INPUT_WHEEL);
                         w.put_i32(dx);
                         w.put_i32(dy);
+                    }
+                    InputEvent::CapsLock { on } => {
+                        w.put_u8(INPUT_CAPS_LOCK);
+                        w.put_bool(on);
                     }
                 }
             }
@@ -442,6 +451,7 @@ impl Message {
                         dx: r.get_i32()?,
                         dy: r.get_i32()?,
                     },
+                    INPUT_CAPS_LOCK => InputEvent::CapsLock { on: r.get_bool()? },
                     other => return Err(DecodeError::BadEnum("InputEvent", other)),
                 };
                 Self::Input(event)
@@ -569,6 +579,8 @@ mod tests {
             pressed: false,
         }));
         roundtrip(Message::Input(InputEvent::Wheel { dx: 0, dy: -120 }));
+        roundtrip(Message::Input(InputEvent::CapsLock { on: true }));
+        roundtrip(Message::Input(InputEvent::CapsLock { on: false }));
     }
 
     #[test]
