@@ -358,6 +358,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "audiocodec"
+version = "0.3.2"
+dependencies = [
+ "anyhow",
+ "opus-pure",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2134,6 +2142,7 @@ name = "mac-agent"
 version = "0.3.2"
 dependencies = [
  "anyhow",
+ "audiocodec",
  "base64",
  "keymap",
  "proto",
@@ -2728,6 +2737,12 @@ dependencies = [
  "nasm-rs",
  "walkdir",
 ]
+
+[[package]]
+name = "opus-pure"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5698f600b1e6ade6b0122e8de6f94c30cb2d15cd74df2e0e34ebaeca3c6ba7f7"
 
 [[package]]
 name = "orbclient"
@@ -4564,6 +4579,7 @@ version = "0.3.2"
 dependencies = [
  "anyhow",
  "arboard",
+ "audiocodec",
  "cpal",
  "eframe",
  "flate2",

@@ -186,7 +186,9 @@ clang -c -fobjc-arc -fmodules -O2 \
   -o "$WORK/VirtualDisplay.o"
 
 echo "==> 编译采集编码助手（arm64）"
-swiftc -O -parse-as-library \
+# 必须显式指定部署目标 14.0：否则按本机（如 macOS 26）默认值编译，
+# 新用到的 Foundation API 会链接 libswift_DarwinFoundation1，旧 macOS（15.x）起不来。
+swiftc -O -parse-as-library -target arm64-apple-macos14.0 \
   -import-objc-header "$ROOT/spikes/virtual-display/VirtualDisplay.h" \
   "$ROOT/spikes/mac-helper/RemoteAgentHelper.swift" \
   "$WORK/VirtualDisplay.o" \

@@ -19,6 +19,8 @@ pub enum FrameKind {
     Audio,
     /// 助手私有 stdout 状态帧。body 为一个 StatusReport 数值，宽高为零。
     Status,
+    /// 助手私有 stdout 显示器列表帧（Mac 端 → agent → 客户端 DisplayInfo 列表）。
+    DisplayList,
 }
 
 impl FrameKind {
@@ -29,6 +31,7 @@ impl FrameKind {
             Self::Clipboard => 2,
             Self::Audio => 3,
             Self::Status => 4,
+            Self::DisplayList => 5,
         }
     }
 
@@ -39,6 +42,7 @@ impl FrameKind {
             2 => Some(Self::Clipboard),
             3 => Some(Self::Audio),
             4 => Some(Self::Status),
+            5 => Some(Self::DisplayList),
             _ => None,
         }
     }
@@ -132,7 +136,9 @@ mod tests {
     fn status_frame_kind_roundtrip() {
         assert_eq!(FrameKind::Status.to_wire(), 4);
         assert_eq!(FrameKind::from_wire(4), Some(FrameKind::Status));
-        assert_eq!(FrameKind::from_wire(5), None);
+        assert_eq!(FrameKind::DisplayList.to_wire(), 5);
+        assert_eq!(FrameKind::from_wire(5), Some(FrameKind::DisplayList));
+        assert_eq!(FrameKind::from_wire(6), None);
         let header = FrameHeader {
             kind: FrameKind::Status,
             frame_id: 0,

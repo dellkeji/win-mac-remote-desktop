@@ -256,6 +256,17 @@ pub struct ClipboardData {
     pub data: Vec<u8>,
 }
 
+/// 一块可采集/可切换的显示器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayInfo {
+    /// 0 起序号（主屏排最前）。
+    pub index: u8,
+    pub width: u16,
+    pub height: u16,
+    /// 系统主显示器。
+    pub main: bool,
+}
+
 /// 会话统计，用于客户端浮层与弱网排查。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SessionStats {
@@ -283,6 +294,13 @@ pub enum Message {
     Clipboard(ClipboardData),
     Stats(SessionStats),
     Goodbye,
+    /// 客户端请求把虚拟显示器改到指定分辨率（Mac 端只在虚拟屏生效时处理）。
+    ResizeVirtualDisplay {
+        width: u16,
+        height: u16,
+    },
+    /// Mac 端回报可采集的显示器列表（主屏排第一）。
+    Displays(Vec<DisplayInfo>),
 }
 
 const TAG_HELLO: u8 = 1;
@@ -295,6 +313,10 @@ const TAG_CLIPBOARD: u8 = 7;
 const TAG_STATS: u8 = 8;
 const TAG_GOODBYE: u8 = 9;
 const TAG_SELECT_DISPLAY: u8 = 10;
+const TAG_RESIZE_VIRTUAL_DISPLAY: u8 = 11;
+const TAG_DISPLAYS: u8 = 12;
+/// 显示器列表上限，防止恶意长度造成大分配。
+const MAX_DISPLAYS: usize = 32;
 
 const INPUT_KEY: u8 = 1;
 const INPUT_MOUSE_MOVE: u8 = 2;
@@ -393,6 +415,22 @@ impl Message {
                 w.put_u16(stats.present_ms);
             }
             Self::Goodbye => w.put_u8(TAG_GOODBYE),
+            Self::ResizeVirtualDisplay { width, height } => {
+                w.put_u8(TAG_RESIZE_VIRTUAL_DISPLAY);
+                w.put_u16(*width);
+                w.put_u16(*height);
+            }
+            Self::Displays(list) => {
+                w.put_u8(TAG_DISPLAYS);
+                let count = list.len().min(MAX_DISPLAYS);
+                w.put_u8(count as u8);
+                for display in list.iter().take(count) {
+                    w.put_u8(display.index);
+                    w.put_u16(display.width);
+                    w.put_u16(display.height);
+                    w.put_bool(display.main);
+                }
+            }
         }
         w.into_vec()
     }
@@ -484,6 +522,26 @@ impl Message {
                 present_ms: r.get_u16()?,
             }),
             TAG_GOODBYE => Self::Goodbye,
+            TAG_RESIZE_VIRTUAL_DISPLAY => Self::ResizeVirtualDisplay {
+                width: r.get_u16()?,
+                height: r.get_u16()?,
+            },
+            TAG_DISPLAYS => {
+                let count = r.get_u8()? as usize;
+                if count > MAX_DISPLAYS {
+                    return Err(DecodeError::BadEnum("Displays", count as u8));
+                }
+                let mut list = Vec::with_capacity(count);
+                for _ in 0..count {
+                    list.push(DisplayInfo {
+                        index: r.get_u8()?,
+                        width: r.get_u16()?,
+                        height: r.get_u16()?,
+                        main: r.get_bool()?,
+                    });
+                }
+                Self::Displays(list)
+            }
             other => return Err(DecodeError::BadTag(other)),
         };
         Ok(message)
@@ -545,6 +603,29 @@ mod tests {
             screen_height: 1964,
             agent_version: "0.1.0".to_owned(),
         }));
+    }
+
+    #[test]
+    fn display_and_resize_roundtrip() {
+        roundtrip(Message::ResizeVirtualDisplay {
+            width: 1600,
+            height: 944,
+        });
+        roundtrip(Message::Displays(vec![
+            DisplayInfo {
+                index: 0,
+                width: 1920,
+                height: 1080,
+                main: true,
+            },
+            DisplayInfo {
+                index: 1,
+                width: 2560,
+                height: 1440,
+                main: false,
+            },
+        ]));
+        roundtrip(Message::Displays(Vec::new()));
     }
 
     #[test]

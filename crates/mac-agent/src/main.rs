@@ -326,9 +326,41 @@ struct Helper {
 struct HelperHandle {
     commands: std_mpsc::Sender<String>,
     frames: watch::Receiver<Option<Arc<Vec<u8>>>>,
-    clips: tokio::sync::broadcast::Sender<String>,
+    clips: tokio::sync::broadcast::Sender<proto::ClipboardData>,
     audio: tokio::sync::broadcast::Sender<Arc<Vec<u8>>>,
     status: watch::Receiver<StatusReport>,
+    displays: watch::Receiver<Vec<proto::DisplayInfo>>,
+}
+
+/// 解助手显示器列表帧：count u8 后每块 index u8 + width u16 BE + height u16 BE + main u8。
+fn decode_display_list(payload: &[u8]) -> Result<Vec<proto::DisplayInfo>> {
+    let Some((&count, rest)) = payload.split_first() else {
+        bail!("显示器列表为空");
+    };
+    let count = count as usize;
+    if rest.len() != count * 6 {
+        bail!(
+            "显示器列表长度不符：count={count}，剩余 {} 字节",
+            rest.len()
+        );
+    }
+    let mut list = Vec::with_capacity(count);
+    for chunk in rest.chunks_exact(6) {
+        list.push(proto::DisplayInfo {
+            index: chunk[0],
+            width: u16::from_be_bytes([chunk[1], chunk[2]]),
+            height: u16::from_be_bytes([chunk[3], chunk[4]]),
+            main: chunk[5] != 0,
+        });
+    }
+    Ok(list)
+}
+
+/// 音频（PCM → Opus）与剪贴板（可含图片）转换状态，给助手输出读取线程用。
+struct AudioTranscoder {
+    channels: usize,
+    encoder: audiocodec::Encoder,
+    frame_id: u64,
 }
 
 /// 记录本会话已发送的 Mac 键码和左/右/中键。
@@ -458,13 +490,15 @@ impl Helper {
         // 视频帧只保留最新一帧；剪贴板帧走独立广播通道，避免被视频帧覆盖
         let (frame_tx, frame_rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
         let (status_tx, status_rx) = watch::channel(StatusReport::WaitingForScreenApproval);
-        let (clip_tx, _) = tokio::sync::broadcast::channel::<String>(32);
+        let (clip_tx, _) = tokio::sync::broadcast::channel::<proto::ClipboardData>(32);
         let clip_tx_thread = clip_tx.clone();
-        // 音频块每 10ms 左右一个，客户端慢时旧块直接被广播通道丢弃，不会无限堆积
+        let (displays_tx, displays_rx) = watch::channel::<Vec<proto::DisplayInfo>>(Vec::new());
+        // 音频块每 20ms（Opus 包）一个，客户端慢时旧块直接被广播通道丢弃，不会无限堆积
         let (audio_tx, _) = tokio::sync::broadcast::channel::<Arc<Vec<u8>>>(64);
         let audio_tx_thread = audio_tx.clone();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
+            let mut transcode: Option<AudioTranscoder> = None;
             loop {
                 let mut len_buf = [0u8; 4];
                 if reader.read_exact(&mut len_buf).is_err() {
@@ -484,14 +518,85 @@ impl Helper {
                 match FrameHeader::decode(&buf) {
                     Ok((header, payload)) => match header.kind {
                         FrameKind::Clipboard => {
-                            if let Ok(text) = String::from_utf8(payload.to_vec()) {
-                                eprintln!("[clip] 收到助手剪贴板 {} 字符", text.chars().count());
-                                let _ = clip_tx_thread.send(text);
+                            if let Some((&raw_format, data)) = payload.split_first() {
+                                if let Some(format) = proto::ClipFormat::from_wire(raw_format) {
+                                    match format {
+                                        proto::ClipFormat::Utf8 => eprintln!(
+                                            "[clip] 收到助手剪贴板文本 {} 字节",
+                                            data.len()
+                                        ),
+                                        proto::ClipFormat::Png => eprintln!(
+                                            "[clip] 收到助手剪贴板图片 {} 字节",
+                                            data.len()
+                                        ),
+                                        _ => {}
+                                    }
+                                    let _ = clip_tx_thread.send(proto::ClipboardData {
+                                        format,
+                                        data: data.to_vec(),
+                                    });
+                                }
                             }
                         }
                         FrameKind::Audio => {
-                            let _ = audio_tx_thread.send(Arc::new(buf));
+                            // 助手的音频是 48 kHz s16le PCM；这里压成 Opus 20ms 包再转发，
+                            // 码率从 1.5 Mbps 降到约 96 kbps。
+                            let channels = header.height as usize;
+                            if header.width as u32 != audiocodec::SAMPLE_RATE
+                                || !(channels == 1 || channels == 2)
+                            {
+                                eprintln!(
+                                    "忽略非 48k 或声道异常的音频帧：{} Hz，{} 声道",
+                                    header.width, header.height
+                                );
+                            } else {
+                                if transcode.as_ref().is_none_or(|state: &AudioTranscoder| {
+                                    state.channels != channels
+                                }) {
+                                    match audiocodec::Encoder::new(channels) {
+                                        Ok(encoder) => {
+                                            transcode = Some(AudioTranscoder {
+                                                channels,
+                                                encoder,
+                                                frame_id: 0,
+                                            });
+                                        }
+                                        Err(error) => {
+                                            eprintln!("创建 Opus 编码器失败：{error:#}");
+                                            transcode = None;
+                                        }
+                                    }
+                                }
+                                if let Some(state) = transcode.as_mut() {
+                                    let mut packets = Vec::new();
+                                    if let Err(error) =
+                                        state.encoder.push_pcm(payload, &mut packets)
+                                    {
+                                        eprintln!("音频压缩失败：{error:#}");
+                                    }
+                                    for packet in packets {
+                                        state.frame_id += 1;
+                                        let out_header = FrameHeader {
+                                            kind: FrameKind::Audio,
+                                            frame_id: state.frame_id,
+                                            capture_ts_us: 0,
+                                            width: audiocodec::SAMPLE_RATE as u16,
+                                            height: channels as u16,
+                                            keyframe: false,
+                                        };
+                                        let mut out = out_header.encode();
+                                        out.extend_from_slice(&packet);
+                                        let _ = audio_tx_thread.send(Arc::new(out));
+                                    }
+                                }
+                            }
                         }
+                        FrameKind::DisplayList => match decode_display_list(payload) {
+                            Ok(list) => {
+                                let _ = displays_tx.send(list);
+                            }
+                            Err(error) => eprintln!("助手显示器列表异常：{error:#}"),
+                        },
                         FrameKind::Status => match decode_helper_status(&header, payload) {
                             Ok(status) => {
                                 status_tx.send_if_modified(|current| {
@@ -544,6 +649,7 @@ impl Helper {
                 clips: clip_tx,
                 audio: audio_tx,
                 status: status_rx,
+                displays: displays_rx,
             },
         })
     }
@@ -738,6 +844,18 @@ async fn handle_session(
         .await?;
 
     eprintln!("[session] 已发 Welcome");
+    // 按客户端请求的窗口尺寸调整虚拟屏分辨率（物理屏/未启用虚拟屏时助手会忽略），
+    // 并让助手立即回报一次显示器列表（供客户端切换）。
+    let req_w = hello.request_width;
+    let req_h = hello.request_height;
+    if (640..=8192).contains(&req_w)
+        && (480..=8192).contains(&req_h)
+        && req_w % 2 == 0
+        && req_h % 2 == 0
+    {
+        let _ = helper.commands.send(format!("resize {req_w} {req_h}"));
+    }
+    let _ = helper.commands.send("list".to_owned());
     let (connection, mut control) = session.split();
 
     // 文件服务：在独立任务里接受客户端打开的双向流，每条流处理一次文件操作。
@@ -754,6 +872,13 @@ async fn handle_session(
     let mut frames = helper.frames.clone();
     let mut clips = helper.clips.subscribe();
     let mut audio = helper.audio.subscribe();
+    let mut displays = helper.displays.clone();
+    let initial_displays = displays.borrow_and_update().clone();
+    if !initial_displays.is_empty() {
+        let _ = control
+            .send_control(&Message::Displays(initial_displays))
+            .await;
+    }
 
     // 屏幕静止时 ScreenCaptureKit 不出帧，新连接会一直黑屏；先补发缓存里的最后一帧
     let cached = frames.borrow().clone();
@@ -796,26 +921,56 @@ async fn handle_session(
                 }
             }
             clip = clips.recv() => {
-                if let Ok(text) = clip {
-                    eprintln!("[clip] 转发剪贴板给客户端");
-                    let _ = control
-                        .send_control(&Message::Clipboard(proto::ClipboardData {
-                            format: proto::ClipFormat::Utf8,
-                            data: text.into_bytes(),
-                        }))
-                        .await;
+                match clip {
+                    Ok(clip) => {
+                        eprintln!(
+                            "[clip] 转发剪贴板给客户端（{:?} {} 字节）",
+                            clip.format,
+                            clip.data.len()
+                        );
+                        let _ = control.send_control(&Message::Clipboard(clip)).await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
+            }
+            changed = displays.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let list = displays.borrow_and_update().clone();
+                let _ = control.send_control(&Message::Displays(list)).await;
             }
             message = control.recv_control() => {
                 let message = message?;
                 match message {
                     Message::Input(event) => apply_input(event, preset, &mut held)?,
                     Message::Clipboard(clip) => {
-                        eprintln!("收到剪贴板：{} 字节", clip.data.len());
-                        if matches!(clip.format, proto::ClipFormat::Utf8) {
+                        eprintln!(
+                            "收到剪贴板：{:?} {} 字节",
+                            clip.format,
+                            clip.data.len()
+                        );
+                        if matches!(
+                            clip.format,
+                            proto::ClipFormat::Utf8 | proto::ClipFormat::Png
+                        ) {
                             use base64::Engine;
-                            let encoded = base64::engine::general_purpose::STANDARD.encode(&clip.data);
-                            let _ = helper.commands.send(format!("clip {encoded}"));
+                            let encoded =
+                                base64::engine::general_purpose::STANDARD.encode(&clip.data);
+                            let _ = helper
+                                .commands
+                                .send(format!("clip {} {encoded}", clip.format.to_wire()));
+                        }
+                    }
+                    Message::ResizeVirtualDisplay { width, height } => {
+                        if (640..=8192).contains(&width)
+                            && (480..=8192).contains(&height)
+                            && width % 2 == 0
+                            && height % 2 == 0
+                        {
+                            eprintln!("客户端请求虚拟屏分辨率：{width}x{height}");
+                            let _ = helper.commands.send(format!("resize {width} {height}"));
                         }
                     }
                     Message::SelectDisplay(index) => {
@@ -879,6 +1034,25 @@ fn apply_input(event: InputEvent, preset: ModifierPreset, held: &mut HeldState) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_list_payload_decodes() {
+        let payload = [
+            2u8, 0, 0x07, 0x80, 0x04, 0x38, 1, 1, 0x0A, 0x00, 0x05, 0xA0, 0,
+        ];
+        let list = decode_display_list(&payload).expect("解析显示器列表");
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            (list[0].index, list[0].width, list[0].height, list[0].main),
+            (0, 1920, 1080, true)
+        );
+        assert_eq!(
+            (list[1].index, list[1].width, list[1].height, list[1].main),
+            (1, 2560, 1440, false)
+        );
+        assert!(decode_display_list(&[]).is_err());
+        assert!(decode_display_list(&[1, 0, 1]).is_err());
+    }
 
     fn parse(extra: &[&str]) -> Result<Options> {
         Options::parse_from(
@@ -1191,15 +1365,17 @@ mod tests {
 
         let (commands, received) = std_mpsc::channel();
         let (_frame_tx, frames) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
-        let (clips, _) = tokio::sync::broadcast::channel::<String>(8);
+        let (clips, _) = tokio::sync::broadcast::channel::<proto::ClipboardData>(8);
         let (audio, _) = tokio::sync::broadcast::channel::<Arc<Vec<u8>>>(8);
         let (_status_tx, status) = watch::channel(StatusReport::Ok);
+        let (_displays_tx, displays) = watch::channel(Vec::new());
         let handle = HelperHandle {
             commands: commands.clone(),
             frames,
             clips,
             audio,
             status,
+            displays,
         };
 
         let held = HeldState::new(commands);

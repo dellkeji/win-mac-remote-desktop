@@ -11,6 +11,7 @@ name = "remote-agent"
 path = "src/main.rs"
 
 [dependencies]
+audiocodec.workspace = true
 proto.workspace = true
 transport.workspace = true
 keymap.workspace = true

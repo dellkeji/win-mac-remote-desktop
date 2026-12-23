@@ -14,6 +14,7 @@ mod files;
 mod hosts;
 mod keys;
 mod net;
+mod png;
 mod provision;
 mod secrets;
 mod video;
@@ -321,6 +322,8 @@ struct NetHandles {
     host_addr: String,
     /// Welcome 里回报的 Mac 端版本（未连接时为 None）。
     agent_version: Option<String>,
+    /// 最近一次 Mac 端回报的可采集显示器列表。
+    displays: Vec<proto::DisplayInfo>,
 }
 
 impl NetHandles {
@@ -410,6 +413,16 @@ struct App {
     wheel_windows: bool,
     /// 界面上下文：网络线程用它按需唤醒重绘。
     egui_ctx: egui::Context,
+    /// 当前选中的显示器序号（主屏为 0）。
+    selected_display: u8,
+    /// 上次发给 Mac 的期望分辨率；None 表示连接（重连）后还要再发一次。
+    remote_size_sent: Option<(u16, u16)>,
+    /// 窗口尺寸变化去抖：待发送的目标与首次变化的时刻。
+    remote_size_pending: Option<((u16, u16), Instant)>,
+    /// 上次与本机交换过的图片剪贴板指纹（FNV-1a），避免重复发送与回环。
+    last_clipboard_image: Option<u64>,
+    /// 是否按窗口尺寸自适应远端分辨率；snapshot / audio-dump 自动化模式不参与。
+    resize_by_window: bool,
 }
 
 impl App {
@@ -476,6 +489,11 @@ impl App {
             was_focused: true,
             wheel_windows: hosts::Settings::load().wheel_windows,
             egui_ctx: cc.egui_ctx.clone(),
+            selected_display: 0,
+            remote_size_sent: None,
+            remote_size_pending: None,
+            last_clipboard_image: None,
+            resize_by_window: cli.snapshot.is_none() && cli.audio_dump.is_none(),
         };
         // --audio-dump：开启录制。没有输出设备时 AudioSink 不存在，收不到音频。
         if app.audio_dump.is_some() {
@@ -737,13 +755,25 @@ impl App {
         let (event_tx, event_rx) = mpsc::channel();
         let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
         let (file_ops_tx, file_ops_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (request_width, request_height) = if self.resize_by_window {
+            desired_remote_size(&self.egui_ctx)
+        } else {
+            // 自动化模式（--snapshot / --audio-dump）不请求改虚拟屏分辨率。
+            (0, 0)
+        };
         let spec = ConnectSpec {
             addr: parsed,
             fingerprint,
             username: username.clone(),
             password: password.clone(),
             bitrate_kbps: self.bitrate,
+            request_width,
+            request_height,
         };
+        self.remote_size_sent = Some((request_width, request_height));
+        self.remote_size_pending = None;
+        self.selected_display = self.pending_display;
+        self.last_clipboard_image = None;
         let io = NetworkIo {
             frames: frame_tx,
             events: net::EventSink::new(event_tx, Some(self.egui_ctx.clone())),
@@ -779,6 +809,7 @@ impl App {
             detail: "正在连接".to_owned(),
             host_addr: addr,
             agent_version: None,
+            displays: Vec::new(),
         });
         self.session = Some(SessionView::default());
     }
@@ -980,6 +1011,9 @@ impl App {
                 } => {
                     net.generation = generation;
                     net.agent_version = Some(agent_version);
+                    // 重连后 Hello 里的尺寸可能已经过时：让 maybe_resize_remote 重新同步一次。
+                    self.remote_size_sent = None;
+                    self.remote_size_pending = None;
                     net.detail = "已连接".to_owned();
                     net.status = Some(StatusReport::Ok);
                     if let Some(session) = self.session.as_mut() {
@@ -1018,16 +1052,51 @@ impl App {
                     net.generation = 0;
                     net.status = None;
                     net.agent_version = None;
+                    net.displays.clear();
                     net.detail = reason;
                 }
-                NetEvent::Clipboard { generation, text } => {
+                NetEvent::Clipboard {
+                    generation,
+                    format,
+                    data,
+                } => {
                     if net::same_session(generation, net.generation) {
-                        if let Some(clipboard) = self.clipboard.as_mut() {
-                            if clipboard.set_text(text.clone()).is_ok() {
-                                self.last_clipboard = text;
+                        match format {
+                            proto::ClipFormat::Utf8 => {
+                                if let Ok(text) = String::from_utf8(data) {
+                                    if let Some(clipboard) = self.clipboard.as_mut() {
+                                        if clipboard.set_text(text.clone()).is_ok() {
+                                            self.last_clipboard = text;
+                                            self.last_clipboard_image = None;
+                                        }
+                                    }
+                                }
                             }
+                            proto::ClipFormat::Png => match png::decode(&data) {
+                                Ok((width, height, rgba)) => {
+                                    let hash = fnv1a_image(width, height, &rgba);
+                                    if let Some(clipboard) = self.clipboard.as_mut() {
+                                        let image = arboard::ImageData {
+                                            width,
+                                            height,
+                                            bytes: std::borrow::Cow::Borrowed(&rgba),
+                                        };
+                                        if clipboard.set_image(image).is_ok() {
+                                            self.last_clipboard.clear();
+                                            self.last_clipboard_image = Some(hash);
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    log_line(&format!("收到图片剪贴板但解码失败：{error:#}"));
+                                }
+                            },
+                            _ => {}
                         }
                     }
+                }
+                NetEvent::Displays(list) => {
+                    net.displays = list;
                 }
                 NetEvent::Fingerprint(value) => {
                     let addr = net.host_addr.clone();
@@ -1206,18 +1275,69 @@ impl App {
         if !net.state.ready(net.generation) {
             return;
         }
-        if let Some(clipboard) = self.clipboard.as_mut() {
-            if let Ok(text) = clipboard.get_text() {
-                if text != self.last_clipboard {
-                    self.last_clipboard = text.clone();
-                    if !text.is_empty() && text.len() < 1_000_000 {
+        let Some(clipboard) = self.clipboard.as_mut() else {
+            return;
+        };
+        // 文本优先；没有文本时再看图片（Windows 剪贴板同一时刻通常只有一种）。
+        if let Ok(text) = clipboard.get_text() {
+            if !text.is_empty() && text != self.last_clipboard && text.len() < 1_000_000 {
+                self.last_clipboard = text.clone();
+                self.last_clipboard_image = None;
+                net.send_message(Message::Clipboard(proto::ClipboardData {
+                    format: proto::ClipFormat::Utf8,
+                    data: text.into_bytes(),
+                }));
+            }
+            return;
+        }
+        if let Ok(image) = clipboard.get_image() {
+            let hash = fnv1a_image(image.width, image.height, &image.bytes);
+            if self.last_clipboard_image != Some(hash) {
+                match png::encode_rgba(image.width, image.height, &image.bytes) {
+                    Ok(data) if data.len() < 8_000_000 => {
+                        self.last_clipboard_image = Some(hash);
+                        self.last_clipboard.clear();
                         net.send_message(Message::Clipboard(proto::ClipboardData {
-                            format: proto::ClipFormat::Utf8,
-                            data: text.into_bytes(),
+                            format: proto::ClipFormat::Png,
+                            data,
                         }));
                     }
+                    Ok(_) => {}
+                    Err(error) => log_line(&format!("图片剪贴板编码失败：{error:#}")),
                 }
             }
+        }
+    }
+
+    /// 窗口尺寸变化去抖 600ms 后，把期望分辨率发给 Mac 端（只对虚拟屏生效）。
+    fn maybe_resize_remote(&mut self, ctx: &egui::Context) {
+        if !self.resize_by_window {
+            return;
+        }
+        let Some(net) = self.net.as_ref() else {
+            return;
+        };
+        if net.generation == 0 {
+            return;
+        }
+        let desired = desired_remote_size(ctx);
+        if self.remote_size_sent == Some(desired) {
+            self.remote_size_pending = None;
+            return;
+        }
+        match self.remote_size_pending {
+            Some((size, at)) if size == desired => {
+                if at.elapsed() >= Duration::from_millis(600) {
+                    net.send_message(Message::ResizeVirtualDisplay {
+                        width: desired.0,
+                        height: desired.1,
+                    });
+                    self.remote_size_sent = Some(desired);
+                    self.remote_size_pending = None;
+                    log_line(&format!("请求虚拟屏分辨率：{}x{}", desired.0, desired.1));
+                }
+            }
+            _ => self.remote_size_pending = Some((desired, Instant::now())),
         }
     }
 
@@ -1708,11 +1828,13 @@ impl App {
         let detail = net.detail.clone();
         let addr = net.host_addr.clone();
         let agent_version = net.agent_version.clone();
+        let displays = net.displays.clone();
         let restarting = self.restart_rx.is_some();
         let has_bundle = self.agent_bundle().is_some();
         let mut reinit = false;
         let mut diagnose = false;
         let mut quality_changed = false;
+        let mut choose_display: Option<u8> = None;
 
         egui::TopBottomPanel::top("session_top")
             .frame(
@@ -1809,6 +1931,29 @@ impl App {
                                 |ui| {
                                     style_wide_menu(ui, DISPLAY_MENU_WIDTH);
                                     let w = DISPLAY_MENU_WIDTH;
+                                    if displays.len() > 1 {
+                                        menu_caption(ui, "显示器");
+                                        for display in &displays {
+                                            let label = if display.main {
+                                                format!("主屏 {}×{}", display.width, display.height)
+                                            } else {
+                                                format!(
+                                                    "显示器 {} · {}×{}",
+                                                    display.index + 1,
+                                                    display.width,
+                                                    display.height
+                                                )
+                                            };
+                                            let checked = display.index == self.selected_display;
+                                            if menu_check_item(ui, w, &label, "", checked).clicked()
+                                            {
+                                                choose_display = Some(display.index);
+                                                ui.close_menu();
+                                            }
+                                        }
+                                        ui.add_space(2.0);
+                                        ui.separator();
+                                    }
                                     menu_caption(ui, "显示模式");
                                     if menu_check_item(
                                         ui,
@@ -1938,6 +2083,17 @@ impl App {
                     });
                 });
             });
+
+        if let Some(index) = choose_display {
+            self.selected_display = index;
+            if let Some(net) = self.net.as_ref() {
+                net.state
+                    .display
+                    .store(index, std::sync::atomic::Ordering::Release);
+                net.send_message(Message::SelectDisplay(index));
+            }
+            log_line(&format!("切换显示器：{index}"));
+        }
 
         if quality_changed {
             if let Some(net) = self.net.as_ref() {
@@ -3623,6 +3779,7 @@ impl eframe::App for App {
             // 文件面板在 session_ui 内部、中央面板之前绘制，保证画面让出面板占用的空间。
             self.session_ui(ctx);
             self.sync_clipboard();
+            self.maybe_resize_remote(ctx);
             // 新帧/事件由网络线程 request_repaint 唤醒；这里只保留低频定时刷新
             //（统计数字与剪贴板 400ms 轮询），空闲时不再空转烧 CPU。
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -4167,6 +4324,43 @@ fn menu_check_item(
         }
     }
     response
+}
+
+/// 顶栏（含面板内边距与下方分隔线）在界面上占用的高度（逻辑点）。
+const TOP_BAR_HEIGHT: f32 = 46.0;
+
+/// 期望的远端（虚拟屏）分辨率：按窗口视频区的物理像素取整到 16，并夹在合理范围内。
+fn desired_remote_size(ctx: &egui::Context) -> (u16, u16) {
+    let rect = ctx.screen_rect();
+    // 第一帧之前拿不到真实窗口大小（egui 默认矩形约 10000×10000）：
+    // 先按默认 1920×1080 请求，连上后再按真实窗口改。
+    if !(100.0..6000.0).contains(&rect.width()) || !(200.0..4000.0).contains(&rect.height()) {
+        return (1920, 1080);
+    }
+    let scale = ctx.pixels_per_point().max(1.0);
+    let quantize = |points: f32, min: f32, max: f32| -> u16 {
+        let pixels = points * scale;
+        let rounded = (pixels / 16.0).round() * 16.0;
+        rounded.clamp(min, max) as u16
+    };
+    let width = quantize(rect.width(), 640.0, 3840.0);
+    let height = quantize((rect.height() - TOP_BAR_HEIGHT).max(240.0), 480.0, 2160.0);
+    (width, height)
+}
+
+/// 图片内容指纹：FNV-1a 64（比默认哈希快，避免每 400ms 对大图做 SipHash）。
+fn fnv1a_image(width: usize, height: usize, rgba: &[u8]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for value in [width as u64, height as u64] {
+        hash ^= value;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    for &byte in rgba {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
 }
 
 /// Windows 的大写锁定是否开启（GetKeyState 低 bit 为切换状态）。

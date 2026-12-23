@@ -66,6 +66,9 @@ pub struct ConnectSpec {
     pub username: String,
     pub password: String,
     pub bitrate_kbps: u32,
+    /// 期望的远端画面（虚拟屏）分辨率；agent 会在虚拟屏生效时按此调整。
+    pub request_width: u16,
+    pub request_height: u16,
 }
 
 /// 客户端持有的连接状态，供界面快速判断是否可发送输入。
@@ -123,8 +126,11 @@ pub enum NetEvent {
     Disconnected(String),
     Clipboard {
         generation: u64,
-        text: String,
+        format: proto::ClipFormat,
+        data: Vec<u8>,
     },
+    /// Mac 端回报的显示器列表（主屏排第一）。
+    Displays(Vec<proto::DisplayInfo>),
     /// 首次连接时学到并信任的服务器指纹。
     Fingerprint(String),
     /// 密码错误：不再自动重连，交回界面重新输入。
@@ -433,8 +439,8 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                     // 客户端是 Windows：Ctrl 映射为 Command，复制粘贴沿用 Ctrl+C/V。
                     preset: keymap::ModifierPreset::WindowsStyle.to_wire(),
                     supports_444: false,
-                    request_width: 1920,
-                    request_height: 1080,
+                    request_width: spec.request_width,
+                    request_height: spec.request_height,
                     // 沿用既有字段带上客户端版本（不改协议线格式）：Mac 端日志能直接看出对端版本。
                     client_name: format!("win-client/{}", env!("CARGO_PKG_VERSION")),
                     username: spec.username.clone(),
@@ -496,11 +502,14 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                         }),
                     )
                     .await?;
-                    send_control(
-                        &mut sender,
-                        &Message::SelectDisplay(io.state.display.load(Ordering::Acquire)),
-                    )
-                    .await
+                    // 只有显式指定（--display N / 用户在菜单里选过）才在握手后发选屏；
+                    // 默认 0 不发：虚拟屏因分辨率自适应重建后，序号 0 可能指向残留的旧屏。
+                    let display = io.state.display.load(Ordering::Acquire);
+                    if display != 0 {
+                        send_control(&mut sender, &Message::SelectDisplay(display)).await
+                    } else {
+                        Ok(())
+                    }
                 };
                 let setup_result = tokio::select! {
                     biased;
@@ -531,6 +540,7 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                     let mut file_queue: std::collections::VecDeque<FileOp> =
                         std::collections::VecDeque::new();
                     let mut file_active = 0usize;
+                    let mut audio_decoder: Option<audiocodec::Decoder> = None;
                     let control_read = read_control(receiver);
                     let receive_frame = || async {
                         loop {
@@ -580,10 +590,20 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                                             if let Some(sink) = &io.audio { sink.reset(); }
                                         }
                                     }
-                                    Ok(Message::Clipboard(clip)) if clip.format == proto::ClipFormat::Utf8 => {
-                                        if let Ok(text) = String::from_utf8(clip.data) {
-                                            let _ = io.events.send(NetEvent::Clipboard { generation, text });
-                                        }
+                                    Ok(Message::Clipboard(clip))
+                                        if matches!(
+                                            clip.format,
+                                            proto::ClipFormat::Utf8 | proto::ClipFormat::Png
+                                        ) =>
+                                    {
+                                        let _ = io.events.send(NetEvent::Clipboard {
+                                            generation,
+                                            format: clip.format,
+                                            data: clip.data,
+                                        });
+                                    }
+                                    Ok(Message::Displays(list)) => {
+                                        let _ = io.events.send(NetEvent::Displays(list));
                                     }
                                     Ok(Message::Goodbye) => break "远端结束会话".to_owned(),
                                     Ok(_) => {}
@@ -603,14 +623,45 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                                         proto::FrameKind::Audio => {
                                             if status == StatusReport::Ok {
                                                 if let Some(sink) = &io.audio {
-                                                    sink.push(header.width as u32, header.height as usize, &payload);
+                                                    let channels = header.height as usize;
+                                                    if (channels == 1 || channels == 2)
+                                                        && header.width as u32
+                                                            == audiocodec::SAMPLE_RATE
+                                                    {
+                                                        let need_new = audio_decoder
+                                                            .as_ref()
+                                                            .is_none_or(|decoder: &audiocodec::Decoder| {
+                                                                decoder.channels() != channels
+                                                            });
+                                                        if need_new {
+                                                            audio_decoder =
+                                                                audiocodec::Decoder::new(channels)
+                                                                    .ok();
+                                                        }
+                                                        if let Some(decoder) =
+                                                            audio_decoder.as_mut()
+                                                        {
+                                                            match decoder.decode(&payload) {
+                                                                Ok(pcm) => sink.push(
+                                                                    header.width as u32,
+                                                                    channels,
+                                                                    pcm,
+                                                                ),
+                                                                Err(error) => eprintln!(
+                                                                    "[audio] 解码失败：{error:#}"
+                                                                ),
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                         proto::FrameKind::Clipboard => {
-                                            if let Ok(text) = String::from_utf8(payload) {
-                                                let _ = io.events.send(NetEvent::Clipboard { generation, text });
-                                            }
+                                            let _ = io.events.send(NetEvent::Clipboard {
+                                                generation,
+                                                format: proto::ClipFormat::Utf8,
+                                                data: payload,
+                                            });
                                         }
                                         _ => {}
                                     },

@@ -4,11 +4,20 @@
 
 ## [0.3.2] - 2026-12-23
 
+### 新增（功能补齐）
+
+- **虚拟屏分辨率自适应**：客户端按窗口视频区的物理像素（16 对齐、640..3840 × 480..2160）在连接 Hello 与窗口尺寸稳定 600ms 后请求分辨率；agent 校验后转给助手；助手用 `execv` 把自身换成带新 `--width/--height` 的同进程（旧虚拟屏随旧进程映像清理，管道保持、QUIC 会话不断）。只在正在采集自有虚拟屏时生效；`--snapshot`/`--audio-dump` 自动化模式不参与。实测 1280×800 窗口 → 1280×768，拉到 1700×1000 → 1680×912。
+- **显示器列表与切换**：助手发 DisplayList 帧 → agent 维护并下发 `Message::Displays`（新 tag 12）；客户端「显示」菜单在 >1 块屏时出现「显示器」分组，点击发 `SelectDisplay`；连接时不再无条件发 `SelectDisplay(0)`（避免虚拟屏重建后选到旧屏）。新增协议消息 `ResizeVirtualDisplay`（tag 11）。
+- **静帧精修**：画面静止约 0.6s 后复用最后一帧 live 像素缓冲强编一帧关键帧，码率临时提到 max(2×, 24 Mbps) 并在回调里恢复；静止期间只补一次，画面变化后重置（用最后一帧缓冲而非 SCScreenshotManager：后者会让 SCStream 再吐一帧导致循环触发）。
+- **图片剪贴板（PNG 双向）**：助手剪贴板帧/命令带格式字节（0=UTF-8，2=PNG），图片读 PNG（或 TIFF/NSImage 转 PNG），写入用 `NSPasteboard.setData(.png)`；agent 按 `ClipFormat` 转发 `Message::Clipboard`；客户端内置极简 PNG 编解码（flate2，解 filter 0..4、RGB/RGBA）并用 `arboard` 读写图片，FNV-1a 指纹防回环，上限 8 MB。实测 Mac→Win 96×48 PNG ↔ Windows DIB 96×48 32bpp；Win 80×40 位图 → Mac PNGf 303 字节。
+- **音频压缩（Opus）**：新增 crate `audiocodec`（纯 Rust `opus-pure`：48 kHz s16le ↔ 20ms Opus 包，96 kbps ≈ PCM 的 1/16，带能量比单测）。agent 在读取助手 PCM 的线程里按声道缓冲 20ms 编码，客户端网络线程按 `FrameKind::Audio` 解码后送 `AudioSink`。实测 `--audio-dump`：6.86s、RMS −38.3 dBFS、峰值 −10.5 dBFS、欠载 0。
+
 ### 修复
 
 - **会话空闲 CPU 占满一个核心**：客户端在连接状态下每帧无条件 `request_repaint()` 空转（实测空闲 102%）。
   改为事件驱动：网络线程发出视频帧/状态/文件进度事件时 `request_repaint()`，界面只保留 250ms 低频定时刷新
   （统计数字与 400ms 剪贴板轮询）；空闲 CPU 实测 102% → 1.8%。
+- **Mac 端旧系统兼容**：arm64 助手编译补 `-target arm64-apple-macos14.0`（此前未指定，按构建机 macOS 26 默认值编译，新 Foundation API 链接了 `libswift_DarwinFoundation1`，在 macOS 15.x 上起不来；修复后 14 台全部恢复正常，macOS 15.7 与 Intel 机器抽测快照通过）。
 - **稳定性验证与修复记录**（`docs/plans/2026-12-23-stability-verification.md`）：
   - `kill -9` agent+helper：<1s 由 launchd 拉起（新 pid），客户端自动重连并恢复画面
   - LaunchAgent `bootout`/`bootstrap`（模拟登录加载，RunAtLoad/KeepAlive）：正常起服务并拉起助手

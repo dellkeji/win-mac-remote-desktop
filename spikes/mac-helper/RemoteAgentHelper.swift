@@ -51,6 +51,14 @@ private enum FrameKind: UInt8 {
     case audio = 3
     /// 助手私有状态：body 为一个 StatusReport 数值，帧头宽高为零。
     case status = 4
+    /// 助手私有显示器列表：body = [count u8][index u8, width u16 BE, height u16 BE, main u8]...
+    case displayList = 5
+}
+
+/// 剪贴板帧 body 的首字节格式，与 proto::ClipFormat 保持一致。
+private enum ClipFormat: UInt8 {
+    case utf8 = 0
+    case png = 2
 }
 
 /// 与 proto::StatusReport 的 wire 数值保持一致。
@@ -149,14 +157,17 @@ final class Encoder {
     private var session: VTCompressionSession?
     private let width: Int
     private let height: Int
+    private let baseBitrate: Int
     private var frameId: UInt64 = 0
     private var forceKeyframe = false
+    private var restoreAfterFrame = false
     private let lock = NSLock()
     var isReady: Bool { session != nil }
 
     init(width: Int, height: Int, bitrate: Int, fps: Int) {
         self.width = width
         self.height = height
+        self.baseBitrate = bitrate
 
         let specification: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true
@@ -222,6 +233,20 @@ final class Encoder {
         lock.unlock()
     }
 
+    /// 静止画面精修：临时抬高码率 + 强制关键帧编一帧，编完在回调里恢复码率。
+    func requestStill() {
+        guard let session else { return }
+        let boost = max(baseBitrate * 2, 24_000_000)
+        let result = VTSessionSetProperty(
+            session, key: kVTCompressionPropertyKey_AverageBitRate,
+            value: NSNumber(value: boost))
+        log("静帧精修：码率临时提升到 \(boost / 1000) kbps，结果 \(result)")
+        lock.lock()
+        forceKeyframe = true
+        restoreAfterFrame = true
+        lock.unlock()
+    }
+
     func encode(_ buffer: CVPixelBuffer, pts: CMTime) {
         guard let session else { return }
         lock.lock()
@@ -283,6 +308,16 @@ final class Encoder {
         var body = parameterSets
         body.append(Data(bytes: pointer, count: length))
         emitFrame(header: header, body: body)
+        lock.lock()
+        let restore = restoreAfterFrame
+        restoreAfterFrame = false
+        lock.unlock()
+        if restore, let session {
+            let result = VTSessionSetProperty(
+                session, key: kVTCompressionPropertyKey_AverageBitRate,
+                value: NSNumber(value: baseBitrate))
+            log("静帧精修完成，码率恢复 \(baseBitrate / 1000) kbps，结果 \(result)")
+        }
     }
 
     private func h264ParameterSets(from format: CMFormatDescription) -> [Data] {
@@ -538,7 +573,16 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
     private var ownedDisplayID: CGDirectDisplayID = 0
     private var missingVirtualChecks = 0
     private let displayOptions: DisplayOptions
+    private var virtualWidth = 0
+    private var virtualHeight = 0
     private var displayDescription = ""
+    private var lastLiveFrameAt = Date.distantPast
+    private var stillSent = false
+    private var lastLivePixelBuffer: CVPixelBuffer?
+    private var stillTimer: DispatchSourceTimer?
+    /// 正在异步重建虚拟屏：期间不跑常规 reconcile，避免与重建抢 create。
+    private var resizing = false
+    private var resizeTask: Task<Void, Never>?
     private var bitrate: Int
     private let fps: Int
     private var switchTask: Task<Void, Never>?
@@ -550,30 +594,93 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
     private var permissionGate = CapturePermissionGate()
     private var lastAccessibilityGranted: Bool?
     var lastPasteboardChangeCount = 0
-    var lastSentClipboard = ""
+    var lastSentClipboard = Data()
+    var lastSentClipboardFormat: UInt8 = ClipFormat.utf8.rawValue
 
     fileprivate init(bitrate: Int, fps: Int, displayOptions: DisplayOptions) {
         self.bitrate = bitrate
         self.fps = fps
         self.displayOptions = displayOptions
+        self.virtualWidth = displayOptions.width
+        self.virtualHeight = displayOptions.height
     }
 
     private func createVirtualDisplay() throws {
         guard ownedDisplayID == 0 else { return }
         let id = VDCreateDisplay(
-            "WinMacRemote", Int32(displayOptions.width), Int32(displayOptions.height), false,
+            "WinMacRemote", Int32(virtualWidth), Int32(virtualHeight), false,
             Int32(fps))
         guard id != 0 else {
             throw NSError(domain: "VirtualDisplay", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: String(cString: VDLastError())])
         }
         ownedDisplayID = id
-        log("[virtual] 已创建并持有 id=\(id) \(displayOptions.width)x\(displayOptions.height)")
+        log("[virtual] 已创建并持有 id=\(id) \(virtualWidth)x\(virtualHeight)")
     }
 
-    /// 主屏排第一，其余按 displayID 升序。仅列表变化时记日志。
+    /// 客户端请求虚拟屏分辨率自适应：直接 exec 自身为新的 --width/--height。
+    /// 不能原地销毁重建：CGVirtualDisplay 释放不保证移除，旧屏会残留在显示器列表里（甚至占着主屏）。
+    /// exec 后旧进程映像连同虚拟屏一起消失，stdin/stdout 管道保持不变，agent 与连接都不受影响。
+    private func resizeVirtualDisplay(_ width: Int, _ height: Int) {
+        // 只有正在采集自己创建的虚拟屏时才自适应；看物理屏时忽略。
+        guard ownedDisplayID != 0, currentDisplayID == ownedDisplayID else { return }
+        guard (640...8192).contains(width), (480...8192).contains(height),
+            width % 2 == 0, height % 2 == 0
+        else {
+            log("[virtual] 忽略非法分辨率 \(width)x\(height)")
+            return
+        }
+        guard width != virtualWidth || height != virtualHeight else { return }
+        log("[virtual] 改分辨率：\(virtualWidth)x\(virtualHeight) → \(width)x\(height)，exec 重建助手")
+        resizing = true
+        virtualWidth = width
+        virtualHeight = height
+        resizeTask?.cancel()
+        resizeTask = Task { @MainActor in
+            // 让已按住的键先抬起再重来，避免切换后卡键。
+            releaseHeldInput()
+            let path = Bundle.main.executablePath ?? CommandLine.arguments[0]
+            var args = ProcessInfo.processInfo.arguments
+            func setArg(_ flag: String, _ value: String) {
+                if let index = args.firstIndex(of: flag), index + 1 < args.count {
+                    args[index + 1] = value
+                } else {
+                    args.append(flag)
+                    args.append(value)
+                }
+            }
+            setArg("--width", "\(width)")
+            setArg("--height", "\(height)")
+            setArg("--virtual-display", "always")
+            var cargs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
+            cargs.append(nil)
+            execv(path, cargs)
+            log("[virtual] exec 重建助手失败：errno=\(errno)")
+            exit(1)
+        }
+    }
+
+    private func emitDisplayList(_ displays: [SCDisplay]) {
+        let main = CGMainDisplayID()
+        var body = Data([UInt8(min(displays.count, 32))])
+        for (index, display) in displays.prefix(32).enumerated() {
+            body.append(UInt8(index))
+            let width = UInt16(clamping: display.width)
+            let height = UInt16(clamping: display.height)
+            body.append(UInt8(width >> 8))
+            body.append(UInt8(width & 0xff))
+            body.append(UInt8(height >> 8))
+            body.append(UInt8(height & 0xff))
+            body.append(display.displayID == main ? 1 : 0)
+        }
+        let header = writeFrameHeader(
+            frameId: 0, ptsUS: 0, width: 0, height: 0, keyframe: false, kind: .displayList)
+        emitFrame(header: header, body: body)
+    }
+
+    /// 主屏排第一，其余按 displayID 升序。列表变化（或 announce）时记日志并回报客户端。
     @MainActor
-    private func sortedDisplays() async throws -> [SCDisplay] {
+    private func sortedDisplays(announce: Bool = false) async throws -> [SCDisplay] {
         let content = try await SCShareableContent.excludingDesktopWindows(
             false, onScreenWindowsOnly: true)
         let main = CGMainDisplayID()
@@ -585,9 +692,10 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
             "#\(index) id=\(display.displayID) \(display.width)x\(display.height)"
                 + (display.displayID == main ? "(主)" : "")
         }.joined(separator: "，")
-        if description != displayDescription {
+        if description != displayDescription || announce {
             displayDescription = description
             log("[display] SCK 显示器列表：\(description)")
+            emitDisplayList(sorted)
         }
         return sorted
     }
@@ -630,6 +738,23 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         displayTimer = timer
         timer.resume()
+        // 静止画面精修：live 画面停下约 0.6s 后，用最后那帧像素缓冲补一次高码率关键帧。
+        // 不用 SCScreenshotManager 重新抓图：抓图会让 SCStream 再吐一帧，导致 0.6s 后又触发。
+        let still = DispatchSource.makeTimerSource(queue: .main)
+        still.schedule(deadline: .now() + 0.5, repeating: 0.25)
+        still.setEventHandler { [weak self] in
+            guard let self, self.hasCapturedFrame, !self.stillSent,
+                let encoder = self.encoder, encoder.isReady,
+                let buffer = self.lastLivePixelBuffer,
+                Date().timeIntervalSince(self.lastLiveFrameAt) > 0.6
+            else { return }
+            self.stillSent = true
+            log("静帧精修：用静止前的画面补高质量关键帧")
+            encoder.requestStill()
+            encoder.encode(buffer, pts: CMClockGetTime(CMClockGetHostTimeClock()))
+        }
+        stillTimer = still
+        still.resume()
     }
 
     func shutdown(code: Int32 = 0) {
@@ -711,6 +836,8 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         let previous = switchTask
         switchTask = Task { @MainActor in
             await previous?.value
+            // 正在重建虚拟屏：等 resizeTask 完成后自己会调用 enqueueCapture。
+            guard !self.resizing else { return }
             defer {
                 if index == nil { reconcileQueued = false }
                 reportStatus()
@@ -725,9 +852,9 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             if wasWaiting { log("[permission] 录屏预检已通过，恢复采集") }
             do {
-                if displayOptions.mode == "always" { try createVirtualDisplay() }
+                if displayOptions.mode == "always" && !resizing { try createVirtualDisplay() }
                 var displays = try await sortedDisplays()
-                if displays.isEmpty && displayOptions.mode == "auto" {
+                if displays.isEmpty && displayOptions.mode == "auto" && !resizing {
                     try createVirtualDisplay()
                     displays = try await sortedDisplays()
                 }
@@ -815,6 +942,9 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
             status == SCFrameStatus.complete.rawValue
         else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        lastLivePixelBuffer = pixelBuffer
+        lastLiveFrameAt = Date()
+        stillSent = false
         if !hasCapturedFrame {
             hasCapturedFrame = true
             reportStatus()
@@ -890,17 +1020,64 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
             let count = current.changeCount
             guard count != self.lastPasteboardChangeCount else { return }
             self.lastPasteboardChangeCount = count
-            guard let text = current.string(forType: .string), !text.isEmpty,
-                text != self.lastSentClipboard, text.utf8.count < 1_000_000
-            else { return }
-            self.lastSentClipboard = text
-            log("[clip] 发出剪贴板 \(text.count) 字符")
-            let header = writeFrameHeader(
-                frameId: 0, ptsUS: 0, width: 0, height: 0, keyframe: false, kind: .clipboard)
-            emitFrame(header: header, body: Data(text.utf8))
+            if let text = current.string(forType: .string), !text.isEmpty,
+                text.utf8.count < 1_000_000
+            {
+                let payload = Data(text.utf8)
+                if payload == self.lastSentClipboard
+                    && self.lastSentClipboardFormat == ClipFormat.utf8.rawValue
+                {
+                    return
+                }
+                self.lastSentClipboard = payload
+                self.lastSentClipboardFormat = ClipFormat.utf8.rawValue
+                log("[clip] 发出剪贴板文本 \(text.count) 字符")
+                self.emitClipboard(format: .utf8, payload: payload)
+                return
+            }
+            if let png = Self.pasteboardPNG(current), png.count < 8_000_000 {
+                if png == self.lastSentClipboard
+                    && self.lastSentClipboardFormat == ClipFormat.png.rawValue
+                {
+                    return
+                }
+                self.lastSentClipboard = png
+                self.lastSentClipboardFormat = ClipFormat.png.rawValue
+                log("[clip] 发出剪贴板图片 \(png.count) 字节")
+                self.emitClipboard(format: .png, payload: png)
+            }
         }
         clipboardTimer = timer
         timer.resume()
+    }
+
+    private func emitClipboard(format: ClipFormat, payload: Data) {
+        var body = Data([format.rawValue])
+        body.append(payload)
+        let header = writeFrameHeader(
+            frameId: 0, ptsUS: 0, width: 0, height: 0, keyframe: false, kind: .clipboard)
+        emitFrame(header: header, body: body)
+    }
+
+    /// 从剪贴板取图片并统一转成 PNG：优先现成 PNG，其次 TIFF/NSImage 转换。
+    private static func pasteboardPNG(_ pasteboard: NSPasteboard) -> Data? {
+        if let png = pasteboard.data(forType: .png) {
+            return png
+        }
+        if let tiff = pasteboard.data(forType: .tiff),
+            let rep = NSBitmapImageRep(data: tiff),
+            let png = rep.representation(using: .png, properties: [:])
+        {
+            return png
+        }
+        if let image = NSImage(pasteboard: pasteboard),
+            let tiff = image.tiffRepresentation,
+            let rep = NSBitmapImageRep(data: tiff),
+            let png = rep.representation(using: .png, properties: [:])
+        {
+            return png
+        }
+        return nil
     }
 
     func handleCommand(_ line: String) {
@@ -934,15 +1111,23 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
             guard parts.count >= 2, let on = Int(parts[1]) else { return }
             setCapsLock(on != 0)
         case "clip":
-            guard parts.count >= 2, let data = Data(base64Encoded: parts[1]),
-                let text = String(data: data, encoding: .utf8)
+            guard parts.count >= 3, let format = UInt8(parts[1]),
+                let payload = Data(base64Encoded: parts[2])
             else { return }
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
-            pasteboard.setString(text, forType: .string)
+            if format == ClipFormat.png.rawValue {
+                pasteboard.setData(payload, forType: .png)
+                log("[clip] 写入剪贴板图片 \(payload.count) 字节")
+            } else if let text = String(data: payload, encoding: .utf8) {
+                pasteboard.setString(text, forType: .string)
+            } else {
+                return
+            }
             // 记下变更计数，避免把自己刚写入的内容再发回去
             lastPasteboardChangeCount = pasteboard.changeCount
-            lastSentClipboard = text
+            lastSentClipboard = payload
+            lastSentClipboardFormat = format
         case "bitrate":
             guard parts.count >= 2, let kbps = Int(parts[1]) else { return }
             bitrate = kbps * 1000
@@ -950,6 +1135,13 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         case "display":
             guard parts.count >= 2, let index = Int(parts[1]) else { return }
             switchDisplay(index)
+        case "list":
+            Task { @MainActor [weak self] in _ = try? await self?.sortedDisplays(announce: true) }
+        case "resize":
+            guard parts.count >= 3, let width = Int(parts[1]), let height = Int(parts[2]) else {
+                return
+            }
+            resizeVirtualDisplay(width, height)
         case "keyframe":
             encoder?.requestKeyframe()
             captureOnce()

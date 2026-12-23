@@ -6,6 +6,7 @@ members = [
     "crates/transport",
     "crates/mac-agent",
     "crates/win-client",
+    "crates/audiocodec",
 ]
 
 [workspace.package]
@@ -18,6 +19,7 @@ publish = false
 proto = { path = "crates/proto" }
 keymap = { path = "crates/keymap" }
 transport = { path = "crates/transport" }
+audiocodec = { path = "crates/audiocodec" }
 
 anyhow = "1"
 

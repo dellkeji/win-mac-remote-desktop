@@ -1,0 +1,11 @@
+[package]
+name = "audiocodec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "远端音频压缩：Opus（48 kHz 立体声 16-bit PCM ↔ 20ms 包）"
+
+[dependencies]
+anyhow.workspace = true
+opus-pure = "0.2"
