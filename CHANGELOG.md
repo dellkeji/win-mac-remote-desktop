@@ -2,6 +2,20 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.3] - 2026-12-23
+
+### 修复
+
+- **远程初始化报「退出码 127」无上下文**：另一台 Windows 的客户端 exe 旁没有 `WinMacRemoteAgent.app` 时会回退到
+  「上传源码现场构建」，而只装了成品 App 的 Mac（`~/win-mac-remote` 下只有 `dist/` 与残留的 `install.sh`，
+  没有 `build-agent.sh`、`crates/`、`~/.cargo/bin/cargo`）在执行 `bash install.sh` 时找不到脚本，shell 返回 127，
+  stderr 不含“错误/失败”字样被过滤掉，只剩「远程初始化失败（退出码 127）」。
+  - 源码模式改为先 SSH 逐项预检（`install.sh` / `build-agent.sh` / `crates` / `cargo`），缺项直接报
+    「只有成品 App，没有可用于源码构建的仓库/工具链（缺少：…）」并提示把 `WinMacRemoteAgent.app`
+    放到客户端同目录（或设置 `agent_app`）后重试。
+  - 初始化失败且没有中文错误行时，兜底附带最后两行原始输出（例如 `bash: ...: No such file or directory`）。
+  - `find_app_bundle` 额外查找 exe 同目录的 `dist-share/` 以及当前工作目录的 `WinMacRemoteAgent.app`。
+
 ## [0.3.2] - 2026-12-23
 
 ### 新增（功能补齐）
@@ -252,6 +266,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.3.3]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.3
 [0.3.2]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.2
 [0.3.1]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.1
 [0.3.0]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.0

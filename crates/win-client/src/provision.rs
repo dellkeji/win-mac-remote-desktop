@@ -140,12 +140,31 @@ pub async fn provision(
     on_line: impl FnMut(&str),
 ) -> Result<String> {
     let host = ssh_host(address);
-    const PROBE: &str =
-        "test -d \"$HOME/win-mac-remote/scripts/mac\" && echo READY || echo MISSING";
+    // 源码模式需要 Mac 上有完整仓库与 Rust 工具链（脚本、crates、~/.cargo/bin/cargo）。
+    // 只装了成品 App 的 Mac（大多数部署机）走这里会在 install.sh 里找不到 build-agent.sh，
+    // 表现为一个没有上下文的「退出码 127」，所以先逐项探测并给出可操作的提示。
+    const PROBE: &str = r#"missing=""
+[ -d "$HOME/win-mac-remote/scripts/mac" ] || missing="$missing 脚本目录"
+[ -f "$HOME/win-mac-remote/scripts/mac/install.sh" ] || missing="$missing install.sh"
+[ -f "$HOME/win-mac-remote/scripts/mac/build-agent.sh" ] || missing="$missing build-agent.sh"
+[ -d "$HOME/win-mac-remote/crates" ] || missing="$missing crates"
+if [ ! -x "$HOME/.cargo/bin/cargo" ] && ! command -v cargo >/dev/null 2>&1; then
+  missing="$missing cargo(Rust工具链)"
+fi
+if [ -z "$missing" ]; then echo "READY"; else echo "MISSING:$missing"; fi"#;
     let probe = run(host, 22, username, password, PROBE, None, |_| {}).await?;
     if !probe.stdout.contains("READY") {
+        let missing = probe
+            .stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("MISSING:"))
+            .map(str::trim)
+            .unwrap_or("未知");
         bail!(
-            "Mac 上还没有项目目录 ~/win-mac-remote。请先把仓库放到那台 Mac 上一次，之后再自动初始化。"
+            "这台 Mac 只有成品 App，没有可用于源码构建的仓库/工具链（缺少：{missing}）。\
+             请在本机客户端 exe 同目录放一份 WinMacRemoteAgent.app（用 dist-share.zip 解压即可，\
+             或在地址簿里把 agent_app 指向该 App），再重试初始化；\
+             或者把完整仓库与 Rust 工具链放到 Mac 的 ~/win-mac-remote 后再试"
         );
     }
 
@@ -162,20 +181,32 @@ bash "$HOME/win-mac-remote/scripts/mac/install.sh"
     let input = format!("{password}\n");
     let output = run(host, 22, username, password, INIT, Some(&input), on_line).await?;
     if output.code != 0 {
-        let tail: String = output
+        let mut tail: Vec<&str> = output
             .stderr
             .lines()
             .chain(output.stdout.lines())
             .filter(|line| line.contains("错误") || line.contains("失败"))
-            .collect::<Vec<_>>()
-            .join("；");
+            .collect();
+        if tail.is_empty() {
+            // 脚本未按约定打印“错误/失败”时（例如命令不存在返回 127），至少回传最后两行原始输出。
+            let mut raw: Vec<&str> = output
+                .stderr
+                .lines()
+                .chain(output.stdout.lines())
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            let keep = raw.len().saturating_sub(2);
+            raw.drain(..keep);
+            tail = raw;
+        }
         bail!(
             "远程初始化失败（退出码 {}）{}",
             output.code,
             if tail.is_empty() {
                 String::new()
             } else {
-                format!("：{tail}")
+                format!("：{}", tail.join("；"))
             }
         );
     }
@@ -254,7 +285,12 @@ pub fn find_app_bundle() -> Option<std::path::PathBuf> {
     let mut candidates = vec![
         dir.join("WinMacRemoteAgent.app"),
         dir.join("dist").join("WinMacRemoteAgent.app"),
+        dir.join("dist-share").join("WinMacRemoteAgent.app"),
     ];
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("WinMacRemoteAgent.app"));
+        candidates.push(cwd.join("dist-share").join("WinMacRemoteAgent.app"));
+    }
     // target/release/win-client.exe -> 仓库根
     let mut cursor = dir.as_path();
     for _ in 0..4 {
@@ -622,6 +658,15 @@ mod tests {
             .any(|e| e.ends_with("scripts/mac/start-agent.sh")));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn source_mode_probe_checks_required_items() {
+        // 保证源码模式的预检覆盖脚本、crates 与 cargo，避免再出现无上下文的退出码 127。
+        let source = include_str!("provision.rs");
+        for needle in ["install.sh", "build-agent.sh", "crates", ".cargo/bin/cargo"] {
+            assert!(source.contains(needle), "预检缺少 {needle}");
+        }
     }
 
     #[test]
