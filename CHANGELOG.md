@@ -2,6 +2,19 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.4] - 2026-12-23
+
+### 修复
+
+- **初始化已有 Mac 端时仍重复安装/报错**：`初始化这台 Mac` 与「连接前自动初始化」之前不检查目标机状态，
+  即使 Mac 上已装着能用的 agent 也会重走安装；只装过成品的 Mac 会在源码模式报「只有成品 App…」。
+  现在初始化前先 SSH 探测 `~/win-mac-remote/dist/WinMacRemoteAgent.app` 与 LaunchAgent：
+  - 已安装且协议匹配（`--version` 含 `协议 v4`）、服务在运行：**跳过初始化直接连接**（不会重启服务，不踢掉其他会话）；
+  - 协议匹配但服务没跑：用 `launchctl bootstrap/kickstart`（或 `start-agent.sh`）拉起后跳过安装；
+  - 协议不匹配（旧版本）：才继续走“上传成品/源码构建”流程更新；
+  - 未安装：按原流程安装。
+  初始化成功/跳过的结果会写入客户端日志；错误本身已说明缺什么时，不再叠加「请确认已开启远程登录」的泛化提示。
+
 ## [0.3.3] - 2026-12-23
 
 ### 修复
@@ -266,6 +279,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.3.4]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.4
 [0.3.3]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.3
 [0.3.2]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.2
 [0.3.1]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.1

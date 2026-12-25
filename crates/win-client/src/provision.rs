@@ -115,6 +115,90 @@ pub async fn run(
     })
 }
 
+/// 初始化前探测目标机：是否已装好可直接使用的 Mac 端（App 存在、协议匹配、服务在跑）。
+#[derive(Debug, PartialEq, Eq)]
+enum ExistingAgent {
+    /// 没有可执行 App。
+    Absent,
+    /// 已安装且协议匹配、服务在运行。
+    Ready(String),
+    /// 已安装且协议匹配，但服务没在跑（探测时已尝试拉起）。
+    NotRunning(String),
+    /// 已安装但协议版本不同，需要走安装流程更新。
+    Outdated(String),
+}
+
+/// 解析探测脚本输出：`WMR_STATE:ABSENT` 或 `WMR_STATE:INSTALLED|版本串|pid`。
+fn parse_agent_probe(stdout: &str, protocol: u16) -> ExistingAgent {
+    let Some(rest) = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("WMR_STATE:INSTALLED|"))
+    else {
+        return ExistingAgent::Absent;
+    };
+    let (version, pid) = rest.split_once('|').unwrap_or((rest, ""));
+    let version = version.trim().to_owned();
+    if !version.contains(&format!("协议 v{protocol}")) {
+        return ExistingAgent::Outdated(version);
+    }
+    if pid.trim().parse::<u32>().is_ok() {
+        ExistingAgent::Ready(version)
+    } else {
+        ExistingAgent::NotRunning(version)
+    }
+}
+
+/// 探测已有安装；协议匹配但服务没跑时尝试用 launchctl 拉起（不重启正在跑的，避免踢掉别的会话）。
+const PROBE_INSTALLED: &str = r#"set -u
+APP="$HOME/win-mac-remote/dist/WinMacRemoteAgent.app"
+BIN="$APP/Contents/MacOS/remote-agent"
+if [ ! -x "$BIN" ]; then echo "WMR_STATE:ABSENT"; exit 0; fi
+VER="$("$BIN" --version 2>&1 | head -1)"
+LABEL="com.winmacremote.agent"
+UID_="$(id -u)"
+PID="$(launchctl list | awk -v l="$LABEL" '$3==l {print $1}')"
+if [ -z "$PID" ] || [ "$PID" = "-" ]; then
+  PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+  if [ -f "$PLIST" ]; then
+    launchctl bootstrap "gui/$UID_" "$PLIST" >/dev/null 2>&1 || true
+    launchctl kickstart "gui/$UID_/$LABEL" >/dev/null 2>&1 || true
+  elif [ -f "$HOME/win-mac-remote/scripts/mac/start-agent.sh" ]; then
+    bash "$HOME/win-mac-remote/scripts/mac/start-agent.sh" >/dev/null 2>&1 || true
+  fi
+  sleep 1
+  PID="$(launchctl list | awk -v l="$LABEL" '$3==l {print $1}')"
+fi
+echo "WMR_STATE:INSTALLED|$VER|$PID""#;
+
+async fn probe_existing_agent(host: &str, username: &str, password: &str) -> Result<ExistingAgent> {
+    let output = run(host, 22, username, password, PROBE_INSTALLED, None, |_| {}).await?;
+    Ok(parse_agent_probe(&output.stdout, proto::PROTOCOL_VERSION))
+}
+
+/// 已有可用安装时直接返回给用户看的结果；需要安装/更新时返回 None 继续原流程。
+fn reuse_existing(existing: &ExistingAgent, on_line: &mut impl FnMut(&str)) -> Option<String> {
+    match existing {
+        ExistingAgent::Absent => None,
+        ExistingAgent::Ready(version) => {
+            let text = format!("检测到 Mac 端已安装并在运行（{version}），跳过重复初始化");
+            on_line(&format!("[init] {text}"));
+            Some(text)
+        }
+        ExistingAgent::NotRunning(version) => {
+            let text = format!("检测到 Mac 端已安装（{version}），已尝试启动服务并跳过重复安装");
+            on_line(&format!("[init] {text}"));
+            Some(text)
+        }
+        ExistingAgent::Outdated(version) => {
+            on_line(&format!(
+                "[init] Mac 端已安装但协议版本不同（{version}，本机协议 v{}），继续初始化以更新",
+                proto::PROTOCOL_VERSION
+            ));
+            None
+        }
+    }
+}
+
 /// 一次完整的远程初始化。返回给用户看的简短结果。
 /// 主机名可能被传成 `IP:端口`，这里只取主机部分；SSH 固定走 22 端口。
 /// 兼容 `[::1]:40443`（去掉方括号）和不带端口的写法。
@@ -137,9 +221,13 @@ pub async fn provision(
     address: &str,
     username: &str,
     password: &str,
-    on_line: impl FnMut(&str),
+    mut on_line: impl FnMut(&str),
 ) -> Result<String> {
     let host = ssh_host(address);
+    let existing = probe_existing_agent(host, username, password).await?;
+    if let Some(message) = reuse_existing(&existing, &mut on_line) {
+        return Ok(message);
+    }
     // 源码模式需要 Mac 上有完整仓库与 Rust 工具链（脚本、crates、~/.cargo/bin/cargo）。
     // 只装了成品 App 的 Mac（大多数部署机）走这里会在 install.sh 里找不到 build-agent.sh，
     // 表现为一个没有上下文的「退出码 127」，所以先逐项探测并给出可操作的提示。
@@ -337,6 +425,10 @@ pub async fn provision_with_bundle(
     mut on_line: impl FnMut(&str),
 ) -> Result<String> {
     let host = ssh_host(address);
+    let existing = probe_existing_agent(host, username, password).await?;
+    if let Some(message) = reuse_existing(&existing, &mut on_line) {
+        return Ok(message);
+    }
     let archive = build_bundle(app_dir)?;
     on_line(&format!(
         "[init] 准备上传 {}（{:.1} MB）",
@@ -658,6 +750,38 @@ mod tests {
             .any(|e| e.ends_with("scripts/mac/start-agent.sh")));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn agent_probe_parsing() {
+        let v4 = "WinMacRemoteAgent 0.3.2（协议 v4）";
+        assert_eq!(
+            parse_agent_probe(
+                "WMR_STATE:INSTALLED|WinMacRemoteAgent 0.3.2（协议 v4）|77102\n",
+                4
+            ),
+            ExistingAgent::Ready(v4.to_owned())
+        );
+        assert_eq!(
+            parse_agent_probe(
+                "WMR_STATE:INSTALLED|WinMacRemoteAgent 0.3.2（协议 v4）|-",
+                4
+            ),
+            ExistingAgent::NotRunning(v4.to_owned())
+        );
+        assert_eq!(
+            parse_agent_probe("WMR_STATE:ABSENT", 4),
+            ExistingAgent::Absent
+        );
+        assert_eq!(
+            parse_agent_probe(
+                "WMR_STATE:INSTALLED|WinMacRemoteAgent 0.3.1（协议 v3）|12",
+                4
+            ),
+            ExistingAgent::Outdated("WinMacRemoteAgent 0.3.1（协议 v3）".to_owned())
+        );
+        // 没输出的异常情况按未安装处理，继续走原安装流程。
+        assert_eq!(parse_agent_probe("", 4), ExistingAgent::Absent);
     }
 
     #[test]

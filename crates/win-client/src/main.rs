@@ -569,7 +569,8 @@ impl App {
         match (kind, finished) {
             // 诊断只展示结果，绝不发起连接。
             (ProvisionKind::Diagnose, _) => {}
-            (ProvisionKind::Init, Ok(_)) => {
+            (ProvisionKind::Init, Ok(message)) => {
+                log_line(&message);
                 let Some(done) = self.provision.take() else {
                     return;
                 };
@@ -607,9 +608,14 @@ impl App {
                         false,
                     );
                 } else {
-                    self.error = Some(format!(
-                        "初始化这台 Mac 失败：{error}。请确认已开启「远程登录」，且目标机可写入 ~/win-mac-remote。"
-                    ));
+                    // 已经说清缺什么（如缺 App/仓库）的错误不再叠加“远程登录”这类泛化提示。
+                    let hint = if error.contains("远程登录") || error.contains("WinMacRemoteAgent")
+                    {
+                        ""
+                    } else {
+                        "。请确认已开启「远程登录」，且目标机可写入 ~/win-mac-remote"
+                    };
+                    self.error = Some(format!("初始化这台 Mac 失败：{error}{hint}"));
                 }
             }
             (ProvisionKind::Update, Ok(message)) => {
