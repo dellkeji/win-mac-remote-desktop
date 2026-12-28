@@ -2,6 +2,21 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.1] - 2026-12-28
+
+### 优化
+
+- **没有客户端时不编无损静帧/不发光标形状**：agent 握手通过后计入会话数并向助手发 `viewers <n>`，
+  会话结束自动归还；助手在 0 个观众时不做光标指纹比较、不编 PNG 静帧，第一个客户端连上时重发当前光标并补一帧静帧。
+  无连接时 Mac 端不再周期性编码 1–3 MB 的整屏 PNG。
+- **静帧解码移到后台线程**：整屏 PNG 解码不再占用界面线程（原来每帧静帧都会卡一下），
+  队列容量 1、只保留最新一帧；应用时若已有更新的实时帧（按采集时间戳比较）则丢弃，避免跨流乱序把旧画面盖回去。
+- **静帧帧头带采集时间戳**：助手写入源帧的 host clock 时间，客户端据此做乱序保护（每帧是独立流）。
+- **助手改分辨率 exec 后保留观众数**：exec 前把观众数写进环境变量 `WMR_VIEWERS`，新进程启动时读回；
+  agent 每个会话还会每 2 秒重发一次 `viewers <n>`（值不变时助手不记日志），避免助手重启后不再发静帧/光标。
+- **光标画在最上层**：菜单/弹窗盖住画面时远端光标不会被遮住。
+- 「无损静帧」客户端日志每 5 秒最多一条，避免频繁刷日志。
+
 ## [0.4.0] - 2026-12-28
 
 ### 新增
@@ -307,6 +322,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.4.1]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.1
 [0.4.0]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.0
 [0.3.4]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.4
 [0.3.3]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.3

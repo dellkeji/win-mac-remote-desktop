@@ -589,6 +589,10 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stillTimer: DispatchSourceTimer?
     /// 每次画面更新自增：异步 PNG 静帧编码完成后若已过期就丢弃，不覆盖新画面。
     private var stillGeneration = 0
+    /// 最近一帧的采集时间戳（微秒，host clock）：静帧帧头带上它，客户端据此丢弃过期静帧。
+    private var lastLivePTS: UInt64 = 0
+    /// 当前连接数：没有客户端时不编 PNG 静帧、不发光标形状，省 CPU 与管道带宽。
+    private var viewerCount = 0
     /// 上一次真正发出的无损静帧原始像素（BGRA）与尺寸：光标闪烁这类细微变化不重复发 PNG。
     private var lastStillPixels: Data?
     private var lastStillWidth = 0
@@ -618,6 +622,8 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         self.displayOptions = displayOptions
         self.virtualWidth = displayOptions.width
         self.virtualHeight = displayOptions.height
+        // 改分辨率时助手会 exec 自身；观众数通过环境变量带过来，避免重启后丢状态。
+        self.viewerCount = Int(ProcessInfo.processInfo.environment["WMR_VIEWERS"] ?? "0") ?? 0
     }
 
     private func createVirtualDisplay() throws {
@@ -667,6 +673,7 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
             setArg("--width", "\(width)")
             setArg("--height", "\(height)")
             setArg("--virtual-display", "always")
+            setenv("WMR_VIEWERS", "\(viewerCount)", 1)
             var cargs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
             cargs.append(nil)
             execv(path, cargs)
@@ -759,7 +766,7 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         let still = DispatchSource.makeTimerSource(queue: .main)
         still.schedule(deadline: .now() + 0.5, repeating: 0.25)
         still.setEventHandler { [weak self] in
-            guard let self, self.hasCapturedFrame, !self.stillSent,
+            guard let self, self.viewerCount > 0, self.hasCapturedFrame, !self.stillSent,
                 let encoder = self.encoder, encoder.isReady,
                 let buffer = self.lastLivePixelBuffer,
                 Date().timeIntervalSince(self.lastLiveFrameAt) > 0.6
@@ -958,6 +965,8 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         stillGeneration &+= 1
+        let livePts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        lastLivePTS = UInt64(max(0, livePts.seconds) * 1_000_000)
         lastLivePixelBuffer = pixelBuffer
         lastLiveFrameAt = Date()
         stillSent = false
@@ -1008,6 +1017,7 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                 if let pixelBuffer = CMSampleBufferGetImageBuffer(sample) {
                     hasCapturedFrame = true
                     stillGeneration &+= 1
+                    lastLivePTS = UInt64(max(0, CMClockGetTime(CMClockGetHostTimeClock()).seconds) * 1_000_000)
                     lastLivePixelBuffer = pixelBuffer
                     lastLiveFrameAt = Date()
                     stillSent = false
@@ -1065,6 +1075,10 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// NSCursor.currentSystem 返回系统当前光标（无论哪个 App 设置），10.6 起可用。
     private func pollCursor() {
+        guard viewerCount > 0 else {
+            lastCursorFingerprint = ""
+            return
+        }
         guard currentDisplayID != 0, currentSize.width > 0,
             let cursor = NSCursor.currentSystem,
             let fingerprint = Self.cursorFingerprint(cursor),
@@ -1146,8 +1160,8 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                 guard self.stillGeneration == generation else { return }  // 期间画面又变了
                 if let png, png.count <= 8 * 1024 * 1024 {
                     let header = writeFrameHeader(
-                        frameId: 1, ptsUS: 0, width: width, height: height, keyframe: true,
-                        kind: .still)
+                        frameId: 1, ptsUS: self.lastLivePTS, width: width, height: height,
+                        keyframe: true, kind: .still)
                     emitFrame(header: header, body: png)
                     self.lastStillPixels = pixels
                     self.lastStillWidth = width
@@ -1166,6 +1180,8 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private static func encodePNG(bgra: Data, width: Int, height: Int, bytesPerRow: Int) -> Data? {
+        // 直接用 BGRA 像素编 PNG：实测先转 RGB 体积几乎不变（约 1.35 MB 对 1.35 MB），
+        // 多一次整屏拷贝不划算，所以保留 BGRA。
         guard let provider = CGDataProvider(data: bgra as CFData) else { return nil }
         let bitmapInfo = CGBitmapInfo(
             rawValue: CGBitmapInfo.byteOrder32Little.rawValue
@@ -1321,6 +1337,18 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                 return
             }
             resizeVirtualDisplay(width, height)
+        case "viewers":
+            guard parts.count >= 2, let count = Int(parts[1]) else { return }
+            let previous = viewerCount
+            viewerCount = max(0, count)
+            guard previous != viewerCount else { return }  // agent 每 2 秒重发一次，值没变就不记日志
+            if previous == 0 && viewerCount > 0 {
+                // 第一个客户端连上：重发当前光标形状并补一帧无损静帧。
+                lastCursorFingerprint = ""
+                stillSent = false
+                lastStillPixels = nil
+            }
+            log("客户端数：\(previous) → \(viewerCount)")
         case "keyframe":
             encoder?.requestKeyframe()
             captureOnce()

@@ -215,6 +215,10 @@ struct SessionView {
     press_sent_at: [Option<Instant>; 3],
     /// 上次同步给 Mac 的 CapsLock 状态；None = 本代连接还没同步过。
     caps_on: Option<bool>,
+    /// 已应用画面的最新采集时间戳（微秒）；跨流乱序到达的旧帧直接丢弃。
+    last_capture_ts: u64,
+    /// 上次打印「无损静帧」日志的时刻（避免每次静帧都刷日志）。
+    last_still_log: Option<Instant>,
 }
 
 struct Stats {
@@ -258,6 +262,8 @@ impl Default for SessionView {
             pending_press: None,
             press_sent_at: [None; 3],
             caps_on: None,
+            last_capture_ts: 0,
+            last_still_log: None,
             stats: Stats::default(),
         }
     }
@@ -425,6 +431,11 @@ struct App {
     resize_by_window: bool,
     /// Mac 端下发的最新光标形状（未收到时为 None，显示系统默认光标）。
     cursor_shape: Option<CursorShapeView>,
+    /// 无损静帧交给后台线程解码（整屏 PNG 解码放到界面线程会卡顿）；容量 1，只留最新。
+    still_tx: mpsc::SyncSender<(u64, u64, Vec<u8>)>,
+    still_rx: mpsc::Receiver<(u64, u64, usize, usize, Vec<u8>, usize)>,
+    still_queued: bool,
+    still_latest: Option<(u64, u64, Vec<u8>)>,
 }
 
 /// 本地绘制的远端光标：PNG 纹理 + 采集画面像素尺寸与热点。
@@ -448,6 +459,38 @@ impl App {
                 (None, None)
             }
         };
+        // 无损静帧（整屏 PNG）解码放后台：界面线程只负责把结果贴成纹理。
+        let (still_tx, still_payload_rx) = mpsc::sync_channel::<(u64, u64, Vec<u8>)>(1);
+        let (still_result_tx, still_rx) =
+            mpsc::channel::<(u64, u64, usize, usize, Vec<u8>, usize)>();
+        std::thread::spawn(move || {
+            while let Ok((generation, capture_ts_us, payload)) = still_payload_rx.recv() {
+                let png_bytes = payload.len();
+                match png::decode(&payload) {
+                    Ok((width, height, rgba)) => {
+                        let _ = still_result_tx.send((
+                            generation,
+                            capture_ts_us,
+                            width,
+                            height,
+                            rgba,
+                            png_bytes,
+                        ));
+                    }
+                    Err(error) => {
+                        log_line(&format!("无损静帧解码失败：{error:#}"));
+                        let _ = still_result_tx.send((
+                            generation,
+                            capture_ts_us,
+                            0,
+                            0,
+                            Vec::new(),
+                            png_bytes,
+                        ));
+                    }
+                }
+            }
+        });
         let clipboard = arboard::Clipboard::new().ok();
         let my_fingerprint = identity.fingerprint().to_hex();
         let mut book = hosts::HostBook::load();
@@ -506,6 +549,10 @@ impl App {
             last_clipboard_image: None,
             resize_by_window: cli.snapshot.is_none() && cli.audio_dump.is_none(),
             cursor_shape: None,
+            still_tx,
+            still_rx,
+            still_queued: false,
+            still_latest: None,
         };
         // --audio-dump：开启录制。没有输出设备时 AudioSink 不存在，收不到音频。
         if app.audio_dump.is_some() {
@@ -1261,23 +1308,27 @@ impl App {
                 if !net::same_session(frame.generation, generation) {
                     continue;
                 }
+                let capture_ts = frame.header.capture_ts_us;
                 if frame.header.kind == proto::FrameKind::Still {
-                    match png::decode(&frame.payload) {
-                        Ok((width, height, rgba)) => {
-                            session.decoder.set_still_rgba(width, height, &rgba);
-                            decoded_any = true;
-                            log_line(&format!(
-                                "无损静帧：{}x{}（{} KB）",
-                                width,
-                                height,
-                                frame.payload.len() / 1024
-                            ));
-                        }
-                        Err(error) => {
-                            log_line(&format!("无损静帧解码失败：{error:#}"));
+                    // 静帧解码放后台；队列里已有任务时只保留最新一帧。
+                    let item = (frame.generation, capture_ts, frame.payload);
+                    if self.still_queued {
+                        self.still_latest = Some(item);
+                    } else {
+                        match self.still_tx.try_send(item) {
+                            Ok(()) => self.still_queued = true,
+                            Err(mpsc::TrySendError::Full(item)) => self.still_latest = Some(item),
+                            Err(mpsc::TrySendError::Disconnected(_)) => {}
                         }
                     }
                     continue;
+                }
+                if capture_ts != 0 {
+                    // 每帧是独立流，跨流可能乱序：比已应用画面更旧的帧直接丢弃。
+                    if capture_ts < session.last_capture_ts {
+                        continue;
+                    }
+                    session.last_capture_ts = capture_ts;
                 }
                 let size = (frame.header.width as usize, frame.header.height as usize);
                 if size.0 == 0 || size.1 == 0 {
@@ -1302,6 +1353,40 @@ impl App {
                         session.errors += 1;
                         session.request_keyframe_at = Some(Instant::now());
                     }
+                }
+            }
+            // 应用后台解码完的无损静帧（期间若有更新的实时帧到达则丢弃）。
+            while let Ok((frame_generation, capture_ts, width, height, rgba, png_bytes)) =
+                self.still_rx.try_recv()
+            {
+                self.still_queued = false;
+                if let Some(latest) = self.still_latest.take() {
+                    match self.still_tx.try_send(latest) {
+                        Ok(()) => self.still_queued = true,
+                        Err(mpsc::TrySendError::Full(latest)) => self.still_latest = Some(latest),
+                        Err(mpsc::TrySendError::Disconnected(_)) => {}
+                    }
+                }
+                if !net::same_session(frame_generation, generation) || width == 0 || height == 0 {
+                    continue;
+                }
+                if capture_ts != 0 && capture_ts < session.last_capture_ts {
+                    continue;
+                }
+                if capture_ts != 0 {
+                    session.last_capture_ts = capture_ts;
+                }
+                session.decoder.set_still_rgba(width, height, &rgba);
+                decoded_any = true;
+                if session
+                    .last_still_log
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+                {
+                    session.last_still_log = Some(Instant::now());
+                    log_line(&format!(
+                        "无损静帧：{width}x{height}（{} KB）",
+                        png_bytes / 1024
+                    ));
                 }
             }
             if decoded_any {
@@ -2286,12 +2371,19 @@ impl App {
                         let origin =
                             pos - egui::vec2(shape.hotspot_x * scale, shape.hotspot_y * scale);
                         let cursor_rect = egui::Rect::from_min_size(origin, size);
-                        ui.painter().with_clip_rect(visible).image(
-                            shape.texture.id(),
-                            cursor_rect,
-                            uv,
-                            egui::Color32::WHITE,
-                        );
+                        // 画在最高层：菜单/弹窗盖住画面时指针也不会消失。
+                        ui.ctx()
+                            .layer_painter(egui::LayerId::new(
+                                egui::Order::Debug,
+                                egui::Id::new("remote-cursor"),
+                            ))
+                            .with_clip_rect(visible)
+                            .image(
+                                shape.texture.id(),
+                                cursor_rect,
+                                uv,
+                                egui::Color32::WHITE,
+                            );
                         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
                     }
                 }

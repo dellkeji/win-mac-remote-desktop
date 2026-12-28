@@ -26,7 +26,31 @@ use std::collections::BTreeSet;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
+
+/// 当前已通过握手的会话数：告诉助手是否有观众（无观众时不编 PNG 静帧、不发光标）。
+static VIEWERS: AtomicUsize = AtomicUsize::new(0);
+
+/// 会话存活期间占用一个“观众”名额，结束时自动归还并通知助手。
+struct ViewerGuard {
+    commands: std_mpsc::Sender<String>,
+}
+
+impl ViewerGuard {
+    fn new(commands: std_mpsc::Sender<String>) -> Self {
+        let count = VIEWERS.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = commands.send(format!("viewers {count}"));
+        Self { commands }
+    }
+}
+
+impl Drop for ViewerGuard {
+    fn drop(&mut self) {
+        let count = VIEWERS.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+        let _ = self.commands.send(format!("viewers {count}"));
+    }
+}
 use tokio::sync::watch;
 use transport::{Identity, Session};
 
@@ -865,6 +889,9 @@ async fn handle_session(
         );
     }
 
+    // 认证与协议检查都通过后才算一个观众（此前不向助手发任何命令）；
+    // 助手据此决定要不要编无损静帧、发光标形状。
+    let _viewer = ViewerGuard::new(helper.commands.clone());
     session
         .send_control(&Message::Welcome(Welcome {
             protocol_version: PROTOCOL_VERSION,
@@ -926,8 +953,16 @@ async fn handle_session(
         }
     }
 
+    // 助手因改分辨率 exec 重启后会丢观众数：每个会话每 2 秒重发一次，幂等。
+    let mut viewer_tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    viewer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
+            _ = viewer_tick.tick() => {
+                let count = VIEWERS.load(Ordering::SeqCst);
+                let _ = helper.commands.send(format!("viewers {count}"));
+            }
             changed = statuses.changed() => {
                 changed.context("助手状态通道已关闭")?;
                 let status = *statuses.borrow_and_update();
