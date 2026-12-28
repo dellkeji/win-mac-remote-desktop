@@ -330,6 +330,24 @@ struct HelperHandle {
     audio: tokio::sync::broadcast::Sender<Arc<Vec<u8>>>,
     status: watch::Receiver<StatusReport>,
     displays: watch::Receiver<Vec<proto::DisplayInfo>>,
+    cursor: watch::Receiver<Option<proto::CursorShape>>,
+}
+
+/// 解助手光标帧：body = hot_x u16 BE + hot_y u16 BE + PNG；宽高在帧头里（采集画面像素）。
+fn decode_cursor_shape(header: &FrameHeader, payload: &[u8]) -> Result<proto::CursorShape> {
+    if header.kind != FrameKind::Cursor || header.width == 0 || header.height == 0 {
+        bail!("助手光标帧头异常");
+    }
+    if payload.len() < 4 {
+        bail!("助手光标帧过短");
+    }
+    Ok(proto::CursorShape {
+        width: header.width,
+        height: header.height,
+        hotspot_x: u16::from_be_bytes([payload[0], payload[1]]),
+        hotspot_y: u16::from_be_bytes([payload[2], payload[3]]),
+        png: payload[4..].to_vec(),
+    })
 }
 
 /// 解助手显示器列表帧：count u8 后每块 index u8 + width u16 BE + height u16 BE + main u8。
@@ -449,7 +467,7 @@ fn decode_helper_status(header: &FrameHeader, payload: &[u8]) -> Result<StatusRe
 
 fn video_dimensions(data: &[u8]) -> Option<(u16, u16)> {
     let (header, payload) = FrameHeader::decode(data).ok()?;
-    (header.kind == FrameKind::Video
+    (matches!(header.kind, FrameKind::Video | FrameKind::Still)
         && header.width > 0
         && header.height > 0
         && !payload.is_empty())
@@ -493,6 +511,7 @@ impl Helper {
         let (clip_tx, _) = tokio::sync::broadcast::channel::<proto::ClipboardData>(32);
         let clip_tx_thread = clip_tx.clone();
         let (displays_tx, displays_rx) = watch::channel::<Vec<proto::DisplayInfo>>(Vec::new());
+        let (cursor_tx, cursor_rx) = watch::channel::<Option<proto::CursorShape>>(None);
         // 音频块每 20ms（Opus 包）一个，客户端慢时旧块直接被广播通道丢弃，不会无限堆积
         let (audio_tx, _) = tokio::sync::broadcast::channel::<Arc<Vec<u8>>>(64);
         let audio_tx_thread = audio_tx.clone();
@@ -613,7 +632,7 @@ impl Helper {
                                 break;
                             }
                         },
-                        FrameKind::Video => {
+                        FrameKind::Video | FrameKind::Still => {
                             if video_dimensions(&buf).is_some() {
                                 let _ = frame_tx.send(Some(Arc::new(buf)));
                             } else {
@@ -621,7 +640,20 @@ impl Helper {
                                 break;
                             }
                         }
-                        FrameKind::Cursor => {} // MVP 使用客户端本地箭头。
+                        FrameKind::Cursor => match decode_cursor_shape(&header, payload) {
+                            Ok(shape) => {
+                                eprintln!(
+                                    "[cursor] 收到助手光标 {}x{} 热点 {},{} 图像 {} 字节",
+                                    shape.width,
+                                    shape.height,
+                                    shape.hotspot_x,
+                                    shape.hotspot_y,
+                                    shape.png.len()
+                                );
+                                let _ = cursor_tx.send(Some(shape));
+                            }
+                            Err(error) => eprintln!("助手光标帧异常：{error:#}"),
+                        },
                     },
                     Err(error) => {
                         eprintln!("助手帧头异常：{error}");
@@ -650,6 +682,7 @@ impl Helper {
                 audio: audio_tx,
                 status: status_rx,
                 displays: displays_rx,
+                cursor: cursor_rx,
             },
         })
     }
@@ -879,6 +912,11 @@ async fn handle_session(
             .send_control(&Message::Displays(initial_displays))
             .await;
     }
+    let mut cursor = helper.cursor.clone();
+    let initial_cursor = cursor.borrow_and_update().clone();
+    if let Some(shape) = initial_cursor {
+        let _ = control.send_control(&Message::Cursor(shape)).await;
+    }
 
     // 屏幕静止时 ScreenCaptureKit 不出帧，新连接会一直黑屏；先补发缓存里的最后一帧
     let cached = frames.borrow().clone();
@@ -940,6 +978,15 @@ async fn handle_session(
                 }
                 let list = displays.borrow_and_update().clone();
                 let _ = control.send_control(&Message::Displays(list)).await;
+            }
+            changed = cursor.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let shape = cursor.borrow_and_update().clone();
+                if let Some(shape) = shape {
+                    let _ = control.send_control(&Message::Cursor(shape)).await;
+                }
             }
             message = control.recv_control() => {
                 let message = message?;
@@ -1034,6 +1081,30 @@ fn apply_input(event: InputEvent, preset: ModifierPreset, held: &mut HeldState) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_shape_payload_decodes() {
+        let header = FrameHeader {
+            kind: FrameKind::Cursor,
+            frame_id: 0,
+            capture_ts_us: 0,
+            width: 28,
+            height: 40,
+            keyframe: false,
+        };
+        let mut body = vec![0, 5, 0, 5];
+        body.extend_from_slice(&[0x89, b'P', b'N', b'G']);
+        let shape = decode_cursor_shape(&header, &body).expect("解析光标");
+        assert_eq!((shape.width, shape.height), (28, 40));
+        assert_eq!((shape.hotspot_x, shape.hotspot_y), (5, 5));
+        assert_eq!(shape.png, vec![0x89, b'P', b'N', b'G']);
+        assert!(decode_cursor_shape(&header, &[0, 5]).is_err());
+        let still = FrameHeader {
+            kind: FrameKind::Video,
+            ..header
+        };
+        assert!(decode_cursor_shape(&still, &body).is_err());
+    }
 
     #[test]
     fn display_list_payload_decodes() {
@@ -1369,6 +1440,7 @@ mod tests {
         let (audio, _) = tokio::sync::broadcast::channel::<Arc<Vec<u8>>>(8);
         let (_status_tx, status) = watch::channel(StatusReport::Ok);
         let (_displays_tx, displays) = watch::channel(Vec::new());
+        let (_cursor_tx, cursor) = watch::channel(None);
         let handle = HelperHandle {
             commands: commands.clone(),
             frames,
@@ -1376,6 +1448,7 @@ mod tests {
             audio,
             status,
             displays,
+            cursor,
         };
 
         let held = HeldState::new(commands);

@@ -59,6 +59,21 @@ impl VideoDecoder {
         &self.rgb
     }
 
+    /// 用一张无损 PNG 静帧（RGBA）直接覆盖当前 RGB 缓冲；不改变 H.264 参考链状态。
+    /// 之后下一帧 H.264 照常覆盖回实时画面。
+    pub fn set_still_rgba(&mut self, width: usize, height: usize, rgba: &[u8]) {
+        if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+            return;
+        }
+        self.size = (width, height);
+        self.rgb.resize(width * height * 3, 0);
+        for (out, pixel) in self.rgb.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
+            out[0] = pixel[0];
+            out[1] = pixel[1];
+            out[2] = pixel[2];
+        }
+    }
+
     /// 解码一帧；返回 true 表示 RGB 缓冲已更新。
     pub fn decode(&mut self, payload: &[u8], keyframe: bool) -> Result<bool> {
         if self.waiting_keyframe && !keyframe {

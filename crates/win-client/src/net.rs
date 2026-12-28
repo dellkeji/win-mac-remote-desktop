@@ -131,6 +131,8 @@ pub enum NetEvent {
     },
     /// Mac 端回报的显示器列表（主屏排第一）。
     Displays(Vec<proto::DisplayInfo>),
+    /// Mac 端下发的光标形状。
+    Cursor(proto::CursorShape),
     /// 首次连接时学到并信任的服务器指纹。
     Fingerprint(String),
     /// 密码错误：不再自动重连，交回界面重新输入。
@@ -605,6 +607,9 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                                     Ok(Message::Displays(list)) => {
                                         let _ = io.events.send(NetEvent::Displays(list));
                                     }
+                                    Ok(Message::Cursor(shape)) => {
+                                        let _ = io.events.send(NetEvent::Cursor(shape));
+                                    }
                                     Ok(Message::Goodbye) => break "远端结束会话".to_owned(),
                                     Ok(_) => {}
                                     Err(error) => break format!("控制通道断开：{error:#}"),
@@ -614,7 +619,7 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                             result = &mut frame_read => {
                                 match result {
                                     Ok((header, payload)) => match header.kind {
-                                        proto::FrameKind::Video => {
+                                        proto::FrameKind::Video | proto::FrameKind::Still => {
                                             if io.frames.send(ReceivedFrame { generation, header, payload }).is_err() {
                                                 break "窗口已关闭".to_owned();
                                             }

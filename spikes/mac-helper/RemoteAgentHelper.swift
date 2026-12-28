@@ -19,10 +19,13 @@
 //   quit                        退出
 
 import AppKit
+import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import ImageIO
 import ScreenCaptureKit
+import UniformTypeIdentifiers
 import VideoToolbox
 
 // MARK: - 帧输出
@@ -46,6 +49,8 @@ private func putVarint(_ value: UInt64, into bytes: inout [UInt8]) {
 
 private enum FrameKind: UInt8 {
     case video = 0
+    /// 光标形状：帧头宽高 = 采集画面像素尺寸，body = hot_x u16 BE + hot_y u16 BE + PNG。
+    case cursor = 1
     case clipboard = 2
     /// 音频：交错 s16le PCM，帧头 width = 采样率，height = 声道数。
     case audio = 3
@@ -53,6 +58,8 @@ private enum FrameKind: UInt8 {
     case status = 4
     /// 助手私有显示器列表：body = [count u8][index u8, width u16 BE, height u16 BE, main u8]...
     case displayList = 5
+    /// 无损 PNG 静帧：画面静止后用 BGRA 抓图编码成 PNG，4:4:4 逐像素无损。
+    case still = 6
 }
 
 /// 剪贴板帧 body 的首字节格式，与 proto::ClipFormat 保持一致。
@@ -174,7 +181,7 @@ final class Encoder {
         ]
         let attributes: [CFString: Any] = [
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
         ]
         var created: VTCompressionSession?
         let context = Unmanaged.passUnretained(self).toOpaque()
@@ -580,6 +587,14 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stillSent = false
     private var lastLivePixelBuffer: CVPixelBuffer?
     private var stillTimer: DispatchSourceTimer?
+    /// 每次画面更新自增：异步 PNG 静帧编码完成后若已过期就丢弃，不覆盖新画面。
+    private var stillGeneration = 0
+    /// 上一次真正发出的无损静帧原始像素（BGRA）与尺寸：光标闪烁这类细微变化不重复发 PNG。
+    private var lastStillPixels: Data?
+    private var lastStillWidth = 0
+    private var lastStillHeight = 0
+    private var cursorTimer: DispatchSourceTimer?
+    private var lastCursorFingerprint = ""
     /// 正在异步重建虚拟屏：期间不跑常规 reconcile，避免与重建抢 create。
     private var resizing = false
     private var resizeTask: Task<Void, Never>?
@@ -738,7 +753,8 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         displayTimer = timer
         timer.resume()
-        // 静止画面精修：live 画面停下约 0.6s 后，用最后那帧像素缓冲补一次高码率关键帧。
+        startCursorPolling()
+        // 静止画面无损精修：live 画面停下约 0.6s 后，把最后一帧编码成 PNG 静帧发送。
         // 不用 SCScreenshotManager 重新抓图：抓图会让 SCStream 再吐一帧，导致 0.6s 后又触发。
         let still = DispatchSource.makeTimerSource(queue: .main)
         still.schedule(deadline: .now() + 0.5, repeating: 0.25)
@@ -749,9 +765,7 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                 Date().timeIntervalSince(self.lastLiveFrameAt) > 0.6
             else { return }
             self.stillSent = true
-            log("静帧精修：用静止前的画面补高质量关键帧")
-            encoder.requestStill()
-            encoder.encode(buffer, pts: CMClockGetTime(CMClockGetHostTimeClock()))
+            self.sendLosslessStill(from: buffer, encoder: encoder)
         }
         stillTimer = still
         still.resume()
@@ -793,7 +807,8 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         configuration.queueDepth = 3
         configuration.showsCursor = false
-        configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        // 用 BGRA 采集：VideoToolbox 自己转 4:2:0 编码；静帧则可直接 PNG 无损输出（全色度）。
+        configuration.pixelFormat = kCVPixelFormatType_32BGRA
         configuration.capturesAudio = true
         configuration.sampleRate = 48_000
         configuration.channelCount = 2
@@ -942,6 +957,7 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
             status == SCFrameStatus.complete.rawValue
         else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        stillGeneration &+= 1
         lastLivePixelBuffer = pixelBuffer
         lastLiveFrameAt = Date()
         stillSent = false
@@ -983,7 +999,7 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                 config.width = display.width
                 config.height = display.height
                 config.showsCursor = false
-                config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                config.pixelFormat = kCVPixelFormatType_32BGRA
                 let sample = try await SCScreenshotManager.captureSampleBuffer(
                     contentFilter: filter, configuration: config)
                 guard stream === expectedStream, encoder === expectedEncoder,
@@ -991,6 +1007,10 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                 else { return }
                 if let pixelBuffer = CMSampleBufferGetImageBuffer(sample) {
                     hasCapturedFrame = true
+                    stillGeneration &+= 1
+                    lastLivePixelBuffer = pixelBuffer
+                    lastLiveFrameAt = Date()
+                    stillSent = false
                     reportStatus()
                     log("单帧抓取完成，提交编码")
                     expectedEncoder.requestKeyframe()
@@ -1005,6 +1025,165 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
         }
+    }
+
+    // MARK: - 光标形状同步
+
+    private func startCursorPolling() {
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.2, repeating: 0.06)
+        timer.setEventHandler { [weak self] in self?.pollCursor() }
+        cursorTimer = timer
+        timer.resume()
+    }
+
+    /// 指纹：最小位图代表的像素 FNV-1a + 逻辑像素 + 热点，避免每帧都做 PNG 编码。
+    private static func cursorFingerprint(_ cursor: NSCursor) -> String? {
+        let reps = cursor.image.representations.compactMap { $0 as? NSBitmapImageRep }
+            .sorted { $0.pixelsWide < $1.pixelsWide }
+        guard let rep = reps.first, let data = rep.bitmapData else { return nil }
+        let length = rep.bytesPerRow * rep.pixelsHigh
+        var hash: UInt64 = 0xcbf29ce484222325
+        for index in 0..<length {
+            hash = (hash ^ UInt64(data[index])) &* 0x100000001b3
+        }
+        let hot = cursor.hotSpot
+        return "\(rep.pixelsWide)x\(rep.pixelsHigh)@\(Int(hot.x)),\(Int(hot.y))#\(String(hash, radix: 16))"
+    }
+
+    /// 取目标 2x 或最大的位图代表编码成 PNG（光标很小，1-2KB）。
+    private static func cursorPNG(_ cursor: NSCursor) -> Data? {
+        let reps = cursor.image.representations.compactMap { $0 as? NSBitmapImageRep }
+            .sorted { $0.pixelsWide < $1.pixelsWide }
+        guard !reps.isEmpty else { return nil }
+        let target = Int(cursor.image.size.width * 2)
+        let chosen = reps.first { $0.pixelsWide >= target } ?? reps[reps.count - 1]
+        guard let png = chosen.representation(using: .png, properties: [:]), png.count <= 256 * 1024
+        else { return nil }
+        return png
+    }
+
+    /// NSCursor.currentSystem 返回系统当前光标（无论哪个 App 设置），10.6 起可用。
+    private func pollCursor() {
+        guard currentDisplayID != 0, currentSize.width > 0,
+            let cursor = NSCursor.currentSystem,
+            let fingerprint = Self.cursorFingerprint(cursor),
+            fingerprint != lastCursorFingerprint
+        else { return }
+        guard let png = Self.cursorPNG(cursor) else { return }
+        let bounds = CGDisplayBounds(currentDisplayID)
+        let scale = bounds.width > 0 ? currentSize.width / bounds.width : 1
+        let width = max(1, min(1024, Int((cursor.image.size.width * scale).rounded())))
+        let height = max(1, min(1024, Int((cursor.image.size.height * scale).rounded())))
+        let hot = cursor.hotSpot
+        let hotX = max(0, min(width - 1, Int((hot.x * scale).rounded())))
+        let hotY = max(0, min(height - 1, Int((hot.y * scale).rounded())))
+        lastCursorFingerprint = fingerprint
+        var body = Data()
+        var hx = UInt16(hotX).bigEndian
+        var hy = UInt16(hotY).bigEndian
+        body.append(Data(bytes: &hx, count: 2))
+        body.append(Data(bytes: &hy, count: 2))
+        body.append(png)
+        let header = writeFrameHeader(
+            frameId: 0, ptsUS: 0, width: width, height: height, keyframe: false, kind: .cursor)
+        emitFrame(header: header, body: body)
+        log("[cursor] 形状变化 \(width)x\(height) 热点 \(hotX),\(hotY) 图像 \(png.count) 字节")
+    }
+
+    // MARK: - 无损静帧
+
+    /// 把当前 BGRA 采集帧编码成 PNG 发一帧静帧（4:4:4 逐像素无损，静止时文字最锐利）。
+    private func sendLosslessStill(from buffer: CVPixelBuffer, encoder: Encoder) {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else {
+            log("静帧精修：像素格式不是 BGRA，退回高码率关键帧")
+            encoder.requestStill()
+            encoder.encode(buffer, pts: CMClockGetTime(CMClockGetHostTimeClock()))
+            return
+        }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        guard width > 0, height > 0, width <= 8192, height <= 8192 else { return }
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+            return
+        }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        let total = bytesPerRow * height
+        if let last = lastStillPixels, lastStillWidth == width, lastStillHeight == height,
+            last.count == total
+        {
+            let current = base.assumingMemoryBound(to: UInt8.self)
+            let significant: Bool = last.withUnsafeBytes { raw in
+                guard let previous = raw.bindMemory(to: UInt8.self).baseAddress else { return true }
+                let threshold = max(256, total / 20_000)
+                var changed = 0
+                var index = 0
+                while index < total {
+                    if previous[index] != current[index] {
+                        changed += 1
+                        if changed > threshold { return true }
+                    }
+                    index += 1
+                }
+                return false
+            }
+            if !significant {
+                // 光标闪烁之类变化：实时帧已够清晰，不重复发整屏 PNG。
+                CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+                return
+            }
+        }
+        let pixels = Data(bytes: base, count: total)
+        CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+        let generation = stillGeneration
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let png = Self.encodePNG(
+                bgra: pixels, width: width, height: height, bytesPerRow: bytesPerRow)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard self.stillGeneration == generation else { return }  // 期间画面又变了
+                if let png, png.count <= 8 * 1024 * 1024 {
+                    let header = writeFrameHeader(
+                        frameId: 1, ptsUS: 0, width: width, height: height, keyframe: true,
+                        kind: .still)
+                    emitFrame(header: header, body: png)
+                    self.lastStillPixels = pixels
+                    self.lastStillWidth = width
+                    self.lastStillHeight = height
+                    log("无损静帧：\(width)x\(height) PNG \(png.count) 字节")
+                } else {
+                    let size = png?.count ?? 0
+                    log("静帧精修：PNG 失败或过大（\(size) 字节），退回高码率关键帧")
+                    if let buffer = self.lastLivePixelBuffer, self.encoder != nil {
+                        encoder.requestStill()
+                        encoder.encode(buffer, pts: CMClockGetTime(CMClockGetHostTimeClock()))
+                    }
+                }
+            }
+        }
+    }
+
+    private static func encodePNG(bgra: Data, width: Int, height: Int, bytesPerRow: Int) -> Data? {
+        guard let provider = CGDataProvider(data: bgra as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGBitmapInfo.byteOrder32Little.rawValue
+                | CGImageAlphaInfo.noneSkipFirst.rawValue)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+            let image = CGImage(
+                width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: bytesPerRow, space: space, bitmapInfo: bitmapInfo, provider: provider,
+                decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        else { return nil }
+        let mutable = CFDataCreateMutable(nil, 0)
+        guard let mutable,
+            let destination = CGImageDestinationCreateWithData(
+                mutable, UTType.png.identifier as CFString, 1, nil)
+        else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return mutable as Data
     }
 
     private var clipboardTimer: DispatchSourceTimer?

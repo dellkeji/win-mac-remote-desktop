@@ -13,7 +13,8 @@ pub mod wire;
 
 pub use frame::{FrameHeader, FrameKind, MAX_FRAME_SIZE};
 pub use message::{
-    ClipFormat, ClipboardData, DisplayInfo, Hello, InputEvent, Message, MouseButton, QualityMode,
-    QualitySettings, SessionStats, StatusReport, Welcome, MAX_MESSAGE_SIZE, PROTOCOL_VERSION,
+    ClipFormat, ClipboardData, CursorShape, DisplayInfo, Hello, InputEvent, Message, MouseButton,
+    QualityMode, QualitySettings, SessionStats, StatusReport, Welcome, MAX_MESSAGE_SIZE,
+    PROTOCOL_VERSION,
 };
 pub use wire::DecodeError;

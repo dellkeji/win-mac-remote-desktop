@@ -21,6 +21,9 @@ pub enum FrameKind {
     Status,
     /// 助手私有 stdout 显示器列表帧（Mac 端 → agent → 客户端 DisplayInfo 列表）。
     DisplayList,
+    /// 无损 PNG 静帧（Mac 端 → agent → 客户端）：CPU 画面静止后补一帧逐像素无损画面，
+    /// 帧头宽高为像素尺寸，body 为 PNG 文件（4:4:4 / 无损，用于文字清晰度）。
+    Still,
 }
 
 impl FrameKind {
@@ -32,6 +35,7 @@ impl FrameKind {
             Self::Audio => 3,
             Self::Status => 4,
             Self::DisplayList => 5,
+            Self::Still => 6,
         }
     }
 
@@ -43,6 +47,7 @@ impl FrameKind {
             3 => Some(Self::Audio),
             4 => Some(Self::Status),
             5 => Some(Self::DisplayList),
+            6 => Some(Self::Still),
             _ => None,
         }
     }
@@ -138,7 +143,9 @@ mod tests {
         assert_eq!(FrameKind::from_wire(4), Some(FrameKind::Status));
         assert_eq!(FrameKind::DisplayList.to_wire(), 5);
         assert_eq!(FrameKind::from_wire(5), Some(FrameKind::DisplayList));
-        assert_eq!(FrameKind::from_wire(6), None);
+        assert_eq!(FrameKind::Still.to_wire(), 6);
+        assert_eq!(FrameKind::from_wire(6), Some(FrameKind::Still));
+        assert_eq!(FrameKind::from_wire(7), None);
         let header = FrameHeader {
             kind: FrameKind::Status,
             frame_id: 0,

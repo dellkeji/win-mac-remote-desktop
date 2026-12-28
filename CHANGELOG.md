@@ -2,6 +2,34 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.0] - 2026-12-28
+
+### 新增
+
+- **光标形状同步**（协议 v5，`Message::Cursor`，tag 13）：
+  - 助手每 60ms 读取 `NSCursor.currentSystem`，用最小位图的像素 FNV-1a + 热点 + 尺寸做指纹，
+    形状变化时把光标编码成 PNG（约 0.8–1.5 KB）连同热点、采集画面像素尺寸经 `FrameKind::Cursor`（1）
+    发帧给 agent；agent 维护 watch 缓存，连上/变化时下发。
+  - 客户端收到后建立光标纹理：指针在画面内且不在文件面板上时隐藏系统光标，按本地指针位置
+    （热点对齐）绘制 Mac 的光标形状；断线/切换设备恢复系统默认光标。
+  - 实测（116）：鼠标移入 TextEdit 文本区 → 助手输出 `23x22 热点 12,11` → 客户端在指针处画出 I 形光标；
+    移出恢复箭头。
+- **无损静帧（4:4:4 全色度清晰度）**：
+  - 屏幕采集从 `420v` 改为 **BGRA**（VideoToolbox 编码时内部转 4:2:0，实时画面行为不变），
+    画面静止约 0.6s 后把最后一帧 BGRA 编码成 **PNG 静帧**（`FrameKind::Still` = 6，帧头宽高 + PNG），
+    客户端用内置 PNG 解码直接替换当前画面缓冲（下一帧 H.264 到达时照常覆盖）。
+    静态文字/代码是逐像素无损（4:4:4 全色度），不再受 4:2:0 与码率限制。
+  - 与上次静帧相比只有细微变化（如光标闪烁，差异字节 < max(256, 总字节/20000)）时不重复发 PNG；
+    编码失败或 PNG > 8MB 时退回高码率 H.264 关键帧（24 Mbps），保证兼容。
+  - 实测（116）：1280×768 PNG ≈ 1.05 MB、1920×1080 ≈ 2.8 MB；`client.log` 记录「无损静帧：WxH（KB）」，
+    静止期间不再重复编码，画面变化后会重新补一帧无损静帧；实时帧在 BGRA 采集下颜色正常。
+  - **4:4:4 面向的说明**：实测 VideoToolbox 在 macOS 26 只接受 10-bit 4:4:4 输入编码 HEVC 4:4:4
+    （SPS `chroma_format_idc=3`），8-bit 444/BGRA 会被转成 4:2:0；而 Windows 端现有纯 Rust 解码
+    （openH264）不支持 HEVC/4:4:4，Media Foundation HEVC 也只解 Main/Main10 4:2:0。
+    因此实时视频仍是 H.264 4:2:0，静止画面改用无损 PNG 静帧达到 4:4:4/无损清晰度。
+- **协议 v5**：`PROTOCOL_VERSION` 4→5，新增 `Message::Cursor(CursorShape)` 与 `FrameKind::Still`。
+  旧 0.3.x 客户端与 0.4.0 Mac 端互不兼容，需两端一起更新（14 台 Mac 已部署 0.4.0）。
+
 ## [0.3.4] - 2026-12-23
 
 ### 修复
@@ -279,6 +307,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.4.0]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.0
 [0.3.4]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.4
 [0.3.3]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.3
 [0.3.2]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.3.2

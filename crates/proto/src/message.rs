@@ -4,7 +4,7 @@ use crate::wire::{DecodeError, Reader, Writer};
 use std::fmt;
 
 /// 当前协议版本。字段含义变化时必须递增。
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// 单条控制消息的硬上限，防止异常长度耗尽内存。
 pub const MAX_MESSAGE_SIZE: usize = 8 * 1024 * 1024;
@@ -256,6 +256,17 @@ pub struct ClipboardData {
     pub data: Vec<u8>,
 }
 
+/// Mac 光标形状（形状变化时下发）。宽高与热点单位都是「采集画面像素」，
+/// 客户端按当前画面缩放比例画在本地指针位置；`png` 为光标图像（带透明通道）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorShape {
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub png: Vec<u8>,
+}
+
 /// 一块可采集/可切换的显示器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayInfo {
@@ -301,6 +312,8 @@ pub enum Message {
     },
     /// Mac 端回报可采集的显示器列表（主屏排第一）。
     Displays(Vec<DisplayInfo>),
+    /// Mac 端下发当前光标形状（形状变化时发送一次）。
+    Cursor(CursorShape),
 }
 
 const TAG_HELLO: u8 = 1;
@@ -315,8 +328,11 @@ const TAG_GOODBYE: u8 = 9;
 const TAG_SELECT_DISPLAY: u8 = 10;
 const TAG_RESIZE_VIRTUAL_DISPLAY: u8 = 11;
 const TAG_DISPLAYS: u8 = 12;
+const TAG_CURSOR: u8 = 13;
 /// 显示器列表上限，防止恶意长度造成大分配。
 const MAX_DISPLAYS: usize = 32;
+/// 光标 PNG 上限，防止异常数据占满内存。
+const MAX_CURSOR_PNG: usize = 256 * 1024;
 
 const INPUT_KEY: u8 = 1;
 const INPUT_MOUSE_MOVE: u8 = 2;
@@ -431,6 +447,14 @@ impl Message {
                     w.put_bool(display.main);
                 }
             }
+            Self::Cursor(shape) => {
+                w.put_u8(TAG_CURSOR);
+                w.put_u16(shape.width);
+                w.put_u16(shape.height);
+                w.put_u16(shape.hotspot_x);
+                w.put_u16(shape.hotspot_y);
+                w.put_bytes(&shape.png);
+            }
         }
         w.into_vec()
     }
@@ -542,6 +566,27 @@ impl Message {
                 }
                 Self::Displays(list)
             }
+            TAG_CURSOR => {
+                let width = r.get_u16()?;
+                let height = r.get_u16()?;
+                let hotspot_x = r.get_u16()?;
+                let hotspot_y = r.get_u16()?;
+                if width == 0 || height == 0 || width > 1024 || height > 1024 {
+                    return Err(DecodeError::BadEnum("CursorShape", 0));
+                }
+                let png = r.get_bytes()?;
+                if png.len() > MAX_CURSOR_PNG {
+                    return Err(DecodeError::BadEnum("CursorShapePng", 0));
+                }
+                let png = png.to_vec();
+                Self::Cursor(CursorShape {
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                    png,
+                })
+            }
             other => return Err(DecodeError::BadTag(other)),
         };
         Ok(message)
@@ -626,6 +671,25 @@ mod tests {
             },
         ]));
         roundtrip(Message::Displays(Vec::new()));
+    }
+
+    #[test]
+    fn cursor_shape_roundtrip() {
+        let shape = CursorShape {
+            width: 28,
+            height: 40,
+            hotspot_x: 5,
+            hotspot_y: 5,
+            png: vec![0x89, b'P', b'N', b'G', 1, 2, 3],
+        };
+        roundtrip(Message::Cursor(shape));
+        roundtrip(Message::Cursor(CursorShape {
+            width: 23,
+            height: 22,
+            hotspot_x: 12,
+            hotspot_y: 11,
+            png: Vec::new(),
+        }));
     }
 
     #[test]

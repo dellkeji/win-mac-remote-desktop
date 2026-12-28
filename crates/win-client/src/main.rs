@@ -423,6 +423,17 @@ struct App {
     last_clipboard_image: Option<u64>,
     /// 是否按窗口尺寸自适应远端分辨率；snapshot / audio-dump 自动化模式不参与。
     resize_by_window: bool,
+    /// Mac 端下发的最新光标形状（未收到时为 None，显示系统默认光标）。
+    cursor_shape: Option<CursorShapeView>,
+}
+
+/// 本地绘制的远端光标：PNG 纹理 + 采集画面像素尺寸与热点。
+struct CursorShapeView {
+    texture: egui::TextureHandle,
+    width: f32,
+    height: f32,
+    hotspot_x: f32,
+    hotspot_y: f32,
 }
 
 impl App {
@@ -494,6 +505,7 @@ impl App {
             remote_size_pending: None,
             last_clipboard_image: None,
             resize_by_window: cli.snapshot.is_none() && cli.audio_dump.is_none(),
+            cursor_shape: None,
         };
         // --audio-dump：开启录制。没有输出设备时 AudioSink 不存在，收不到音频。
         if app.audio_dump.is_some() {
@@ -827,6 +839,7 @@ impl App {
         }
         self.session = None;
         self.file_browser = None;
+        self.cursor_shape = None;
         self.restart_due = false;
         self.restart_rx = None;
         self.restart_tries = 0;
@@ -1059,6 +1072,7 @@ impl App {
                     net.status = None;
                     net.agent_version = None;
                     net.displays.clear();
+                    self.cursor_shape = None;
                     net.detail = reason;
                 }
                 NetEvent::Clipboard {
@@ -1104,6 +1118,25 @@ impl App {
                 NetEvent::Displays(list) => {
                     net.displays = list;
                 }
+                NetEvent::Cursor(shape) => match png::decode(&shape.png) {
+                    Ok((width, height, rgba)) => {
+                        let image =
+                            egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                        let texture = ctx.load_texture(
+                            format!("cursor-{width}x{height}"),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.cursor_shape = Some(CursorShapeView {
+                            texture,
+                            width: shape.width as f32,
+                            height: shape.height as f32,
+                            hotspot_x: shape.hotspot_x as f32,
+                            hotspot_y: shape.hotspot_y as f32,
+                        });
+                    }
+                    Err(error) => log_line(&format!("光标形状解码失败：{error:#}")),
+                },
                 NetEvent::Fingerprint(value) => {
                     let addr = net.host_addr.clone();
                     if let Some(host) = self.book.hosts.iter_mut().find(|host| host.addr == addr) {
@@ -1226,6 +1259,24 @@ impl App {
             let mut decoded_any = false;
             for frame in frames {
                 if !net::same_session(frame.generation, generation) {
+                    continue;
+                }
+                if frame.header.kind == proto::FrameKind::Still {
+                    match png::decode(&frame.payload) {
+                        Ok((width, height, rgba)) => {
+                            session.decoder.set_still_rgba(width, height, &rgba);
+                            decoded_any = true;
+                            log_line(&format!(
+                                "无损静帧：{}x{}（{} KB）",
+                                width,
+                                height,
+                                frame.payload.len() / 1024
+                            ));
+                        }
+                        Err(error) => {
+                            log_line(&format!("无损静帧解码失败：{error:#}"));
+                        }
+                    }
                     continue;
                 }
                 let size = (frame.header.width as usize, frame.header.height as usize);
@@ -2122,8 +2173,10 @@ impl App {
                 let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                 let panel_rect = ui.max_rect();
                 let mut image_rect = panel_rect;
+                let mut video_size = (0usize, 0usize);
                 if let Some(session) = self.session.as_mut() {
                     let (w, h) = session.decoder.size();
+                    video_size = (w, h);
                     if w > 0 && h > 0 {
                         if self.actual_pixels {
                             // 1:1 实际像素：最近邻、不缩放，放进可滚动区域。
@@ -2220,6 +2273,26 @@ impl App {
                         if close {
                             self.show_stats = false;
                         }
+                    }
+                }
+                // 远端光标形状：指针在画面内（且不在文件面板上）时隐藏系统光标，按本地指针位置画 Mac 的光标。
+                if let (Some(shape), Some(pos)) = (self.cursor_shape.as_ref(), ui.ctx().pointer_hover_pos())
+                {
+                    let visible = image_rect.intersect(panel_rect);
+                    let over_panel = self.file_panel_rect.is_some_and(|panel| panel.contains(pos));
+                    if video_size.0 > 0 && visible.contains(pos) && !over_panel {
+                        let scale = image_rect.width() / video_size.0 as f32;
+                        let size = egui::vec2(shape.width * scale, shape.height * scale);
+                        let origin =
+                            pos - egui::vec2(shape.hotspot_x * scale, shape.hotspot_y * scale);
+                        let cursor_rect = egui::Rect::from_min_size(origin, size);
+                        ui.painter().with_clip_rect(visible).image(
+                            shape.texture.id(),
+                            cursor_rect,
+                            uv,
+                            egui::Color32::WHITE,
+                        );
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
                     }
                 }
                 if !connected {
