@@ -621,9 +621,8 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
                                     Ok((header, payload)) => match header.kind {
                                         proto::FrameKind::Video | proto::FrameKind::Still => {
                                             if io.frames.send(ReceivedFrame { generation, header, payload }).is_err() {
-                                                break "窗口已关闭".to_owned();
+                                                break "解码线程已退出".to_owned();
                                             }
-                                            io.events.wake();
                                         }
                                         proto::FrameKind::Audio => {
                                             if status == StatusReport::Ok {

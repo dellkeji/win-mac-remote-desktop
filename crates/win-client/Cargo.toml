@@ -19,6 +19,7 @@ anyhow.workspace = true
 tokio.workspace = true
 quinn.workspace = true
 openh264 = "0.6"
+bytemuck = "1"
 arboard = "3"
 cpal = "0.15"
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }

@@ -10,6 +10,7 @@
 //!   win-client --print                           # 打印本机客户端指纹
 
 mod audio;
+mod decode;
 mod files;
 mod hosts;
 mod keys;
@@ -21,10 +22,7 @@ mod video;
 
 use anyhow::{anyhow, bail, Context, Result};
 use eframe::egui;
-use net::{
-    ConnectSpec, ConnectionState, NetEvent, NetworkIo, NetworkWorker, Outgoing, ReceivedFrame,
-    SentInputs,
-};
+use net::{ConnectSpec, ConnectionState, NetEvent, NetworkIo, NetworkWorker, Outgoing, SentInputs};
 use proto::{InputEvent, Message, StatusReport};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -196,15 +194,16 @@ impl FileBrowser {
 }
 
 struct SessionView {
-    decoder: video::VideoDecoder,
+    /// 解码线程共享状态：最新图像、尺寸与统计计数。
+    decode: Arc<decode::DecodeShared>,
     texture: Option<egui::TextureHandle>,
-    rgba: Vec<u8>,
+    /// 最近一次上传的图像：快照（--snapshot）从这里取像素。
+    last_image: Option<Arc<egui::ColorImage>>,
     modifiers: keys::ModifierTracker,
     sent: SentInputs,
     last_mouse: Option<(i32, i32)>,
     physical_buttons: [bool; 3],
     blocked_buttons: [bool; 3],
-    errors: u64,
     request_keyframe_at: Option<Instant>,
     stats: Stats,
     /// 纹理用最近邻（放大或 1:1 时更锐利）；缩小时用线性。
@@ -215,55 +214,54 @@ struct SessionView {
     press_sent_at: [Option<Instant>; 3],
     /// 上次同步给 Mac 的 CapsLock 状态；None = 本代连接还没同步过。
     caps_on: Option<bool>,
-    /// 已应用画面的最新采集时间戳（微秒）；跨流乱序到达的旧帧直接丢弃。
-    last_capture_ts: u64,
-    /// 上次打印「无损静帧」日志的时刻（避免每次静帧都刷日志）。
-    last_still_log: Option<Instant>,
+    /// 上次把性能摘要写进 client.log 的时刻。
+    last_perf_log: Instant,
 }
 
 struct Stats {
-    frames: u64,
-    bytes: u64,
-    decode_us: u64,
+    /// 界面线程把图像交给纹理的耗时（微秒累计 / 次数）。
+    upload_us: u64,
+    uploads: u64,
     fps: f32,
     mbps: f32,
     decode_ms: f32,
+    convert_ms: f32,
+    upload_ms: f32,
     window: Instant,
 }
 
 impl Default for Stats {
     fn default() -> Self {
         Self {
-            frames: 0,
-            bytes: 0,
-            decode_us: 0,
+            upload_us: 0,
+            uploads: 0,
             fps: 0.0,
             mbps: 0.0,
             decode_ms: 0.0,
+            convert_ms: 0.0,
+            upload_ms: 0.0,
             window: Instant::now(),
         }
     }
 }
 
-impl Default for SessionView {
-    fn default() -> Self {
+impl SessionView {
+    fn new(decode: Arc<decode::DecodeShared>) -> Self {
         Self {
-            decoder: video::VideoDecoder::new().expect("创建解码器失败"),
+            decode,
             texture: None,
-            rgba: Vec::new(),
+            last_image: None,
             modifiers: keys::ModifierTracker::default(),
             sent: SentInputs::default(),
             last_mouse: None,
             physical_buttons: [false; 3],
             blocked_buttons: [false; 3],
-            errors: 0,
             request_keyframe_at: None,
             use_nearest: false,
             pending_press: None,
             press_sent_at: [None; 3],
             caps_on: None,
-            last_capture_ts: 0,
-            last_still_log: None,
+            last_perf_log: Instant::now(),
             stats: Stats::default(),
         }
     }
@@ -316,7 +314,6 @@ impl Provision {
 struct NetHandles {
     /// 持有网络线程；丢弃时发 Goodbye 并回收线程。
     _worker: NetworkWorker,
-    frames: mpsc::Receiver<ReceivedFrame>,
     events: mpsc::Receiver<NetEvent>,
     input: tokio::sync::mpsc::UnboundedSender<Outgoing>,
     /// 文件操作请求通道；通过网络线程内的 QUIC 连接执行。
@@ -431,11 +428,6 @@ struct App {
     resize_by_window: bool,
     /// Mac 端下发的最新光标形状（未收到时为 None，显示系统默认光标）。
     cursor_shape: Option<CursorShapeView>,
-    /// 无损静帧交给后台线程解码（整屏 PNG 解码放到界面线程会卡顿）；容量 1，只留最新。
-    still_tx: mpsc::SyncSender<(u64, u64, Vec<u8>)>,
-    still_rx: mpsc::Receiver<(u64, u64, usize, usize, Vec<u8>, usize)>,
-    still_queued: bool,
-    still_latest: Option<(u64, u64, Vec<u8>)>,
 }
 
 /// 本地绘制的远端光标：PNG 纹理 + 采集画面像素尺寸与热点。
@@ -459,38 +451,6 @@ impl App {
                 (None, None)
             }
         };
-        // 无损静帧（整屏 PNG）解码放后台：界面线程只负责把结果贴成纹理。
-        let (still_tx, still_payload_rx) = mpsc::sync_channel::<(u64, u64, Vec<u8>)>(1);
-        let (still_result_tx, still_rx) =
-            mpsc::channel::<(u64, u64, usize, usize, Vec<u8>, usize)>();
-        std::thread::spawn(move || {
-            while let Ok((generation, capture_ts_us, payload)) = still_payload_rx.recv() {
-                let png_bytes = payload.len();
-                match png::decode(&payload) {
-                    Ok((width, height, rgba)) => {
-                        let _ = still_result_tx.send((
-                            generation,
-                            capture_ts_us,
-                            width,
-                            height,
-                            rgba,
-                            png_bytes,
-                        ));
-                    }
-                    Err(error) => {
-                        log_line(&format!("无损静帧解码失败：{error:#}"));
-                        let _ = still_result_tx.send((
-                            generation,
-                            capture_ts_us,
-                            0,
-                            0,
-                            Vec::new(),
-                            png_bytes,
-                        ));
-                    }
-                }
-            }
-        });
         let clipboard = arboard::Clipboard::new().ok();
         let my_fingerprint = identity.fingerprint().to_hex();
         let mut book = hosts::HostBook::load();
@@ -549,10 +509,6 @@ impl App {
             last_clipboard_image: None,
             resize_by_window: cli.snapshot.is_none() && cli.audio_dump.is_none(),
             cursor_shape: None,
-            still_tx,
-            still_rx,
-            still_queued: false,
-            still_latest: None,
         };
         // --audio-dump：开启录制。没有输出设备时 AudioSink 不存在，收不到音频。
         if app.audio_dump.is_some() {
@@ -861,10 +817,16 @@ impl App {
                 self.store_password(index, &password);
             }
         }
+        let decode_shared = Arc::new(decode::DecodeShared::default());
+        decode::spawn(
+            frame_rx,
+            Arc::clone(&state),
+            Arc::clone(&decode_shared),
+            self.egui_ctx.clone(),
+        );
         let worker = NetworkWorker::spawn(spec, self.identity.clone(), io);
         self.net = Some(NetHandles {
             _worker: worker,
-            frames: frame_rx,
             events: event_rx,
             input: input_tx,
             file_ops: file_ops_tx,
@@ -876,7 +838,7 @@ impl App {
             agent_version: None,
             displays: Vec::new(),
         });
-        self.session = Some(SessionView::default());
+        self.session = Some(SessionView::new(decode_shared));
     }
 
     fn teardown(&mut self, reason: &str) {
@@ -1085,7 +1047,6 @@ impl App {
                     if let Some(session) = self.session.as_mut() {
                         session.sent = SentInputs::default();
                         session.last_mouse = None;
-                        let _ = session.decoder.reset();
                     }
                 }
                 NetEvent::Status { generation, status } => {
@@ -1296,112 +1257,68 @@ impl App {
             self.teardown("认证失败或协议不兼容");
             return;
         }
-        // 解码视频
-        let mut frames = Vec::new();
-        while let Ok(frame) = net.frames.try_recv() {
-            frames.push(frame);
-        }
-        let generation = net.generation;
+        // 视频解码在独立线程完成：这里只取最新图像上传成纹理，并折算每秒统计。
         if let Some(session) = self.session.as_mut() {
-            let mut decoded_any = false;
-            for frame in frames {
-                if !net::same_session(frame.generation, generation) {
-                    continue;
-                }
-                let capture_ts = frame.header.capture_ts_us;
-                if frame.header.kind == proto::FrameKind::Still {
-                    // 静帧解码放后台；队列里已有任务时只保留最新一帧。
-                    let item = (frame.generation, capture_ts, frame.payload);
-                    if self.still_queued {
-                        self.still_latest = Some(item);
-                    } else {
-                        match self.still_tx.try_send(item) {
-                            Ok(()) => self.still_queued = true,
-                            Err(mpsc::TrySendError::Full(item)) => self.still_latest = Some(item),
-                            Err(mpsc::TrySendError::Disconnected(_)) => {}
-                        }
-                    }
-                    continue;
-                }
-                if capture_ts != 0 {
-                    // 每帧是独立流，跨流可能乱序：比已应用画面更旧的帧直接丢弃。
-                    if capture_ts < session.last_capture_ts {
-                        continue;
-                    }
-                    session.last_capture_ts = capture_ts;
-                }
-                let size = (frame.header.width as usize, frame.header.height as usize);
-                if size.0 == 0 || size.1 == 0 {
-                    continue;
-                }
-                if session.decoder.size() != (0, 0) && session.decoder.size() != size {
-                    let _ = session.decoder.reset();
-                }
-                session.stats.frames += 1;
-                session.stats.bytes += frame.payload.len() as u64;
+            if let Some(image) = session.decode.take_image() {
                 let start = Instant::now();
-                match session
-                    .decoder
-                    .decode(&frame.payload, frame.header.keyframe)
-                {
-                    Ok(true) => {
-                        session.stats.decode_us += start.elapsed().as_micros() as u64;
-                        decoded_any = true;
-                    }
-                    Ok(false) => {}
-                    Err(_) => {
-                        session.errors += 1;
-                        session.request_keyframe_at = Some(Instant::now());
-                    }
-                }
+                upload_texture(ctx, session, image);
+                session.stats.upload_us += start.elapsed().as_micros() as u64;
+                session.stats.uploads += 1;
             }
-            // 应用后台解码完的无损静帧（期间若有更新的实时帧到达则丢弃）。
-            while let Ok((frame_generation, capture_ts, width, height, rgba, png_bytes)) =
-                self.still_rx.try_recv()
+            // 解码失败后线程只打标记；300ms 去抖后由 handle_remote_input 发 RequestKeyframe。
+            if session
+                .decode
+                .keyframe_wanted
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                && session.request_keyframe_at.is_none()
             {
-                self.still_queued = false;
-                if let Some(latest) = self.still_latest.take() {
-                    match self.still_tx.try_send(latest) {
-                        Ok(()) => self.still_queued = true,
-                        Err(mpsc::TrySendError::Full(latest)) => self.still_latest = Some(latest),
-                        Err(mpsc::TrySendError::Disconnected(_)) => {}
-                    }
-                }
-                if !net::same_session(frame_generation, generation) || width == 0 || height == 0 {
-                    continue;
-                }
-                if capture_ts != 0 && capture_ts < session.last_capture_ts {
-                    continue;
-                }
-                if capture_ts != 0 {
-                    session.last_capture_ts = capture_ts;
-                }
-                session.decoder.set_still_rgba(width, height, &rgba);
-                decoded_any = true;
-                if session
-                    .last_still_log
-                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
-                {
-                    session.last_still_log = Some(Instant::now());
-                    log_line(&format!(
-                        "无损静帧：{width}x{height}（{} KB）",
-                        png_bytes / 1024
-                    ));
-                }
-            }
-            if decoded_any {
-                upload_texture(ctx, session);
+                session.request_keyframe_at = Some(Instant::now());
             }
             if session.stats.window.elapsed() >= Duration::from_secs(1) {
                 let seconds = session.stats.window.elapsed().as_secs_f32();
-                session.stats.fps = session.stats.frames as f32 / seconds;
-                session.stats.mbps = session.stats.bytes as f32 * 8.0 / seconds / 1_000_000.0;
-                session.stats.decode_ms =
-                    session.stats.decode_us as f32 / 1000.0 / session.stats.frames.max(1) as f32;
-                session.stats.frames = 0;
-                session.stats.bytes = 0;
-                session.stats.decode_us = 0;
+                let frames = session
+                    .decode
+                    .frames
+                    .swap(0, std::sync::atomic::Ordering::Relaxed);
+                let bytes = session
+                    .decode
+                    .bytes
+                    .swap(0, std::sync::atomic::Ordering::Relaxed);
+                let decode_us = session
+                    .decode
+                    .decode_us
+                    .swap(0, std::sync::atomic::Ordering::Relaxed);
+                let convert_us = session
+                    .decode
+                    .convert_us
+                    .swap(0, std::sync::atomic::Ordering::Relaxed);
+                let converts = session
+                    .decode
+                    .converts
+                    .swap(0, std::sync::atomic::Ordering::Relaxed);
+                session.stats.fps = frames as f32 / seconds;
+                session.stats.mbps = bytes as f32 * 8.0 / seconds / 1_000_000.0;
+                session.stats.decode_ms = decode_us as f32 / 1000.0 / frames.max(1) as f32;
+                // 「转换」是线程里的 YUV→RGBA；「上传」是界面线程把图像交给纹理的耗时。
+                session.stats.convert_ms = convert_us as f32 / 1000.0 / converts.max(1) as f32;
+                session.stats.upload_ms =
+                    session.stats.upload_us as f32 / 1000.0 / session.stats.uploads.max(1) as f32;
+                session.stats.upload_us = 0;
+                session.stats.uploads = 0;
                 session.stats.window = Instant::now();
+                // 有画面在流动时每 10 秒记一条摘要，现场排查卡顿/掉帧不用再靠截图读 HUD。
+                if frames > 0 && session.last_perf_log.elapsed() >= Duration::from_secs(10) {
+                    session.last_perf_log = Instant::now();
+                    log_line(&format!(
+                        "[perf] {:.1} fps  {:.2} Mbps  解码 {:.2} ms  转换 {:.2} ms  上传 {:.2} ms  解码失败累计 {}",
+                        session.stats.fps,
+                        session.stats.mbps,
+                        session.stats.decode_ms,
+                        session.stats.convert_ms,
+                        session.stats.upload_ms,
+                        session.decode.errors.load(std::sync::atomic::Ordering::Relaxed)
+                    ));
+                }
             }
         }
     }
@@ -2260,7 +2177,7 @@ impl App {
                 let mut image_rect = panel_rect;
                 let mut video_size = (0usize, 0usize);
                 if let Some(session) = self.session.as_mut() {
-                    let (w, h) = session.decoder.size();
+                    let (w, h) = session.decode.size();
                     video_size = (w, h);
                     if w > 0 && h > 0 {
                         if self.actual_pixels {
@@ -3231,7 +3148,7 @@ impl App {
                 .file_panel_rect
                 .is_some_and(|panel| panel.contains(*pos))
         });
-        let (w, h) = session.decoder.size();
+        let (w, h) = session.decode.size();
         let mapped = hover.and_then(|pos| map_mouse(pos, rect, w, h));
         let mut moved_now = false;
         if let Some(mapped) = mapped {
@@ -3740,14 +3657,21 @@ fn stats_lines(
             status.map(StatusReport::describe).unwrap_or("未知")
         ),
         format!(
-            "FPS {:.1}  码率 {:.2} Mbps  解码 {:.2} ms",
-            session.stats.fps, session.stats.mbps, session.stats.decode_ms
+            "FPS {:.1}  码率 {:.2} Mbps  解码 {:.2} ms  转换 {:.2} ms  上传 {:.2} ms",
+            session.stats.fps,
+            session.stats.mbps,
+            session.stats.decode_ms,
+            session.stats.convert_ms,
+            session.stats.upload_ms
         ),
         format!(
             "远端 {}x{}  错误 {}",
-            session.decoder.size().0,
-            session.decoder.size().1,
-            session.errors
+            session.decode.size().0,
+            session.decode.size().1,
+            session
+                .decode
+                .errors
+                .load(std::sync::atomic::Ordering::Relaxed)
         ),
         format!("音频 {} 块  峰值 {}/32768", audio.0, audio.1),
         format!(
@@ -3760,32 +3684,19 @@ fn stats_lines(
     ]
 }
 
-fn upload_texture(ctx: &egui::Context, session: &mut SessionView) {
-    let (width, height) = session.decoder.size();
-    if width == 0 || height == 0 {
-        return;
-    }
-    let rgb = session.decoder.rgb();
-    if rgb.len() < width * height * 3 {
-        return;
-    }
-    session.rgba.clear();
-    session.rgba.reserve(width * height * 4);
-    for pixel in rgb.chunks_exact(3) {
-        session
-            .rgba
-            .extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-    }
-    let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &session.rgba);
+fn upload_texture(ctx: &egui::Context, session: &mut SessionView, image: Arc<egui::ColorImage>) {
     let options = if session.use_nearest {
         egui::TextureOptions::NEAREST
     } else {
         egui::TextureOptions::LINEAR
     };
+    // 图像在解码线程里已经是 Color32，直接共享 Arc 交给纹理，不再有逐像素转换/拷贝。
+    let data = egui::ImageData::Color(Arc::clone(&image));
     match session.texture.as_mut() {
-        Some(texture) => texture.set(image, options),
-        None => session.texture = Some(ctx.load_texture("remote-video", image, options)),
+        Some(texture) => texture.set(data, options),
+        None => session.texture = Some(ctx.load_texture("remote-video", data, options)),
     }
+    session.last_image = Some(image);
 }
 
 /// 扁平配色：浅灰底、白色卡片、单一强调色。
@@ -4001,13 +3912,19 @@ impl eframe::App for App {
         if let Some((path, seconds)) = self.snapshot.clone() {
             if self.snapshot_start.elapsed() >= Duration::from_secs(seconds) {
                 if let Some(session) = self.session.as_ref() {
-                    let (w, h) = session.decoder.size();
-                    if w > 0 && h > 0 {
-                        let mut data = format!("P6\n{w} {h}\n255\n").into_bytes();
-                        data.extend_from_slice(session.decoder.rgb());
-                        let _ = std::fs::write(&path, data);
-                        println!("快照已写入 {}，远端 {w}x{h}", path.display());
-                        std::process::exit(0);
+                    if let Some(image) = session.last_image.as_ref() {
+                        let [w, h] = image.size;
+                        if w > 0 && h > 0 {
+                            let mut data = format!("P6\n{w} {h}\n255\n").into_bytes();
+                            data.reserve(w * h * 3);
+                            for pixel in &image.pixels {
+                                let [r, g, b, _] = pixel.to_array();
+                                data.extend_from_slice(&[r, g, b]);
+                            }
+                            let _ = std::fs::write(&path, data);
+                            println!("快照已写入 {}，远端 {w}x{h}", path.display());
+                            std::process::exit(0);
+                        }
                     }
                 }
             }

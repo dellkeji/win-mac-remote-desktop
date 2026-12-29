@@ -204,6 +204,19 @@ final class Encoder {
         self.session = session
 
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        // 显式标注 BT.709 矩阵 + 限幅（16–235）：Windows 客户端按这个标准做 YUV→RGB。
+        // 不写的话由 VideoToolbox 按分辨率/来源自己挑，不同系统版本可能不一致，客户端就无法还原正确的颜色。
+        // 传递函数必须标成 sRGB（与采集源一致）：标成 BT.709 会让 VT 把 sRGB 曲线转换成 709 OETF，
+        // 客户端并不会反转，结果中灰 128 变成 116（实测）；sRGB 与 709 的原色相同，所以原色照旧用 709。
+        VTSessionSetProperty(
+            session, key: kVTCompressionPropertyKey_ColorPrimaries,
+            value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(
+            session, key: kVTCompressionPropertyKey_TransferFunction,
+            value: kCVImageBufferTransferFunction_sRGB)
+        VTSessionSetProperty(
+            session, key: kVTCompressionPropertyKey_YCbCrMatrix,
+            value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         VTSessionSetProperty(
             session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         // 关键帧间隔 1 秒：静止屏幕下补帧频繁，短 GOP 恢复更快
@@ -816,6 +829,8 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         configuration.showsCursor = false
         // 用 BGRA 采集：VideoToolbox 自己转 4:2:0 编码；静帧则可直接 PNG 无损输出（全色度）。
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
+        // 固定输出 sRGB：广色域屏（Display P3）上不指定的话，像素值按 P3 解释，Windows 端会偏艳。
+        configuration.colorSpaceName = CGColorSpace.sRGB
         configuration.capturesAudio = true
         configuration.sampleRate = 48_000
         configuration.channelCount = 2
@@ -1009,6 +1024,7 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                 config.height = display.height
                 config.showsCursor = false
                 config.pixelFormat = kCVPixelFormatType_32BGRA
+                config.colorSpaceName = CGColorSpace.sRGB
                 let sample = try await SCScreenshotManager.captureSampleBuffer(
                     contentFilter: filter, configuration: config)
                 guard stream === expectedStream, encoder === expectedEncoder,

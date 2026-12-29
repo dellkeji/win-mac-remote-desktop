@@ -479,6 +479,60 @@ impl Drop for HeldState {
     }
 }
 
+/// 会话内的视频帧放行判断：保证发给客户端的 H.264 帧序号连续（参考链不断）。
+struct VideoGate {
+    /// 上一个已放行视频帧的 frame_id；None = 还没有放行过关键帧。
+    last_id: Option<u64>,
+    /// 是否已经为当前断链请求过关键帧（避免每个 P 帧都重复请求）。
+    requested: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GateDecision {
+    Send,
+    /// 断链后第一次跳过：需要请求关键帧。
+    SkipRequestKeyframe,
+    /// 已在等关键帧：直接跳过。
+    Skip,
+}
+
+impl VideoGate {
+    fn new() -> Self {
+        Self {
+            last_id: None,
+            requested: false,
+        }
+    }
+
+    /// 非视频帧（静帧等）不参与连续性判断，直接放行。
+    fn check(&mut self, header: &FrameHeader) -> GateDecision {
+        if header.kind != FrameKind::Video {
+            return GateDecision::Send;
+        }
+        if header.keyframe {
+            self.last_id = Some(header.frame_id);
+            self.requested = false;
+            return GateDecision::Send;
+        }
+        match self.last_id {
+            Some(last) if header.frame_id == last.wrapping_add(1) => {
+                self.last_id = Some(header.frame_id);
+                GateDecision::Send
+            }
+            _ => {
+                // 断链（或还没拿到过关键帧）：丢掉 P 帧，只在第一次请求关键帧。
+                self.last_id = None;
+                if self.requested {
+                    GateDecision::Skip
+                } else {
+                    self.requested = true;
+                    GateDecision::SkipRequestKeyframe
+                }
+            }
+        }
+    }
+}
+
 fn decode_helper_status(header: &FrameHeader, payload: &[u8]) -> Result<StatusReport> {
     if header.kind != FrameKind::Status || header.width != 0 || header.height != 0 {
         bail!("助手状态帧头异常");
@@ -946,12 +1000,18 @@ async fn handle_session(
     }
 
     // 屏幕静止时 ScreenCaptureKit 不出帧，新连接会一直黑屏；先补发缓存里的最后一帧
+    let mut video_gate = VideoGate::new();
     let cached = frames.borrow().clone();
     if let Some(data) = cached {
         if let Ok((header, payload)) = FrameHeader::decode(&data) {
+            // 缓存帧若是 P 帧：客户端会因等待关键帧而忽略它；这里只记下序号，
+            // 后面第一个关键帧再放行。
+            let _ = video_gate.check(&header);
             let _ = transport::send_frame(&connection, &header, payload).await;
         }
     }
+    // 握手完成后再要一个关键帧：连接时那次请求可能早在客户端就绪前就被消耗了。
+    let _ = helper.commands.send("keyframe".to_owned());
 
     // 助手因改分辨率 exec 重启后会丢观众数：每个会话每 2 秒重发一次，幂等。
     let mut viewer_tick = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -975,6 +1035,18 @@ async fn handle_session(
                 let frame = frames.borrow_and_update().clone();
                 if let Some(data) = frame {
                     let (header, payload) = FrameHeader::decode(&data)?;
+                    // 帧通道只保留最新一帧：会话循环稍慢就会丢掉中间的 P 帧。
+                    // 发出去一个断了参考链的 P 帧，客户端会解码失败并冻结到下个关键帧，
+                    // 所以按 frame_id 检查连续性，断链时先跳过 P 帧并主动要一个关键帧。
+                    match video_gate.check(&header) {
+                        GateDecision::Send => {}
+                        GateDecision::SkipRequestKeyframe => {
+                            eprintln!("[session] 视频帧不连续（落后丢帧），跳到下一个关键帧");
+                            let _ = helper.commands.send("keyframe".to_owned());
+                            continue;
+                        }
+                        GateDecision::Skip => continue,
+                    }
                     if let Err(error) = transport::send_frame(&connection, &header, payload).await {
                         return Err(error).context("发送帧失败");
                     }
@@ -1116,6 +1188,61 @@ fn apply_input(event: InputEvent, preset: ModifierPreset, held: &mut HeldState) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn video_header(frame_id: u64, keyframe: bool) -> FrameHeader {
+        FrameHeader {
+            kind: FrameKind::Video,
+            frame_id,
+            capture_ts_us: 0,
+            width: 1280,
+            height: 768,
+            keyframe,
+        }
+    }
+
+    #[test]
+    fn video_gate_passes_contiguous_frames() {
+        let mut gate = VideoGate::new();
+        assert_eq!(gate.check(&video_header(1, true)), GateDecision::Send);
+        assert_eq!(gate.check(&video_header(2, false)), GateDecision::Send);
+        assert_eq!(gate.check(&video_header(3, false)), GateDecision::Send);
+    }
+
+    #[test]
+    fn video_gate_skips_after_gap_until_keyframe() {
+        let mut gate = VideoGate::new();
+        assert_eq!(gate.check(&video_header(1, true)), GateDecision::Send);
+        // 帧 2 被 watch 通道覆盖丢失：帧 3 的参考链已断。
+        assert_eq!(
+            gate.check(&video_header(3, false)),
+            GateDecision::SkipRequestKeyframe
+        );
+        // 之后的 P 帧继续跳过，且不重复请求。
+        assert_eq!(gate.check(&video_header(4, false)), GateDecision::Skip);
+        assert_eq!(gate.check(&video_header(5, false)), GateDecision::Skip);
+        // 关键帧恢复放行，随后又连续。
+        assert_eq!(gate.check(&video_header(6, true)), GateDecision::Send);
+        assert_eq!(gate.check(&video_header(7, false)), GateDecision::Send);
+    }
+
+    #[test]
+    fn video_gate_waits_for_first_keyframe_and_ignores_non_video() {
+        let mut gate = VideoGate::new();
+        // 新会话拿到的缓存帧是 P 帧：不放行，请求关键帧。
+        assert_eq!(
+            gate.check(&video_header(10, false)),
+            GateDecision::SkipRequestKeyframe
+        );
+        let still = FrameHeader {
+            kind: FrameKind::Still,
+            ..video_header(1, true)
+        };
+        assert_eq!(gate.check(&still), GateDecision::Send);
+        assert_eq!(gate.check(&video_header(11, true)), GateDecision::Send);
+        // 编码器重建后 frame_id 回到 1：关键帧直接放行并重置序号。
+        assert_eq!(gate.check(&video_header(1, true)), GateDecision::Send);
+        assert_eq!(gate.check(&video_header(2, false)), GateDecision::Send);
+    }
 
     #[test]
     fn cursor_shape_payload_decodes() {
