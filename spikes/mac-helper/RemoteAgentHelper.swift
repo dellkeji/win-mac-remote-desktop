@@ -407,6 +407,11 @@ private func postKey(code: UInt16, pressed: Bool) {
 /// 注入时要加上它，副屏才会落到正确位置。
 private var displayOrigin = CGPoint.zero
 
+/// 最近一次 `move` 命令的目标位置（全局坐标）。点击一律用它，而不是去读系统当前光标：
+/// CGEventPost 的移动是异步投递的，紧接着读 `CGEvent(source: nil).location` 常常还是旧位置，
+/// 按下与松开落在不同点就成了“拖动”（框选出多个图标），双击也会因为位置漂移被判成两次单击。
+private var lastPointer: CGPoint?
+
 private func postMouseMove(x: Double, y: Double) {
     let source = CGEventSource(stateID: .hidSystemState)
     let type: CGEventType
@@ -424,15 +429,19 @@ private func postMouseMove(x: Double, y: Double) {
         type = .mouseMoved
         button = .left
     }
+    let target = CGPoint(x: x + displayOrigin.x, y: y + displayOrigin.y)
+    lastPointer = target
     CGEvent(
         mouseEventSource: source, mouseType: type,
-        mouseCursorPosition: CGPoint(x: x + displayOrigin.x, y: y + displayOrigin.y),
+        mouseCursorPosition: target,
         mouseButton: button
     )?.post(tap: .cghidEventTap)
 }
 
 /// 双击需要显式告诉系统"这是第几次点击"。CGEventPost 不会自己累加，
 /// Finder 因此把连续两次点击当成两次单击，表现为双击无效。
+/// 诊断开关：agent 收到 `diag 1` 命令后打开（避免每次都要改环境变量重启）。
+private var diagInput = false
 private var lastClickTime: [UInt32: CFAbsoluteTime] = [:]
 private var lastClickPoint: [UInt32: CGPoint] = [:]
 private var clickCounts: [UInt32: Int] = [:]
@@ -440,7 +449,8 @@ private var clickCounts: [UInt32: Int] = [:]
 private func postClick(pressed: Bool, button: CGMouseButton = .left) {
     guard pressed || heldButtons.contains(button.rawValue) else { return }
     let source = CGEventSource(stateID: .hidSystemState)
-    let location = CGEvent(source: nil)?.location ?? .zero
+    // 没收到过 move（极少）才退回读系统光标。
+    let location = lastPointer ?? CGEvent(source: nil)?.location ?? .zero
     let type: CGEventType
     switch button {
     case .left: type = pressed ? .leftMouseDown : .leftMouseUp
@@ -467,6 +477,10 @@ private func postClick(pressed: Bool, button: CGMouseButton = .left) {
     else { return }
     // 按下与抬起都要带同一个计数，系统才认这是一次双击的第二下。
     event.setIntegerValueField(.mouseEventClickState, value: Int64(clickCounts[key] ?? 1))
+    if diagInput || FileManager.default.fileExists(atPath: "/tmp/wmr-diag") {
+        let stamp = String(format: "%.3f", CFAbsoluteTimeGetCurrent().truncatingRemainder(dividingBy: 1000))
+        log("[diag] \(stamp) \(pressed ? "按下" : "松开") \(button.rawValue) 位置 \(location.x),\(location.y) clickState=\(clickCounts[key] ?? 1) 已按住=\(heldButtons.sorted())")
+    }
     event.post(tap: .cghidEventTap)
     if pressed { heldButtons.insert(button.rawValue) } else { heldButtons.remove(button.rawValue) }
 }
@@ -1353,6 +1367,9 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                 return
             }
             resizeVirtualDisplay(width, height)
+        case "diag":
+            diagInput = parts.count >= 2 && parts[1] == "1"
+            log("[diag] 输入诊断 \(diagInput ? "开" : "关")")
         case "viewers":
             guard parts.count >= 2, let count = Int(parts[1]) else { return }
             let previous = viewerCount

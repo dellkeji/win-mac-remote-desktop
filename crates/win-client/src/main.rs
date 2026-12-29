@@ -14,6 +14,7 @@ mod decode;
 mod files;
 mod hosts;
 mod keys;
+mod mouse;
 mod net;
 mod png;
 mod provision;
@@ -201,17 +202,12 @@ struct SessionView {
     last_image: Option<Arc<egui::ColorImage>>,
     modifiers: keys::ModifierTracker,
     sent: SentInputs,
-    last_mouse: Option<(i32, i32)>,
-    physical_buttons: [bool; 3],
-    blocked_buttons: [bool; 3],
+    /// 鼠标事件调度：按顺序、带最小间隔地发给 Mac（见 mouse.rs）。
+    mouse: mouse::MouseScheduler,
     request_keyframe_at: Option<Instant>,
     stats: Stats,
     /// 纹理用最近邻（放大或 1:1 时更锐利）；缩小时用线性。
     use_nearest: bool,
-    /// 同位置点击的延迟按下（先补发移动，等一会儿再发按下）。
-    pending_press: Option<(Instant, usize)>,
-    /// 每个按键最后一次发出“按下”的时刻：保证按下和松开之间至少隔一小会儿。
-    press_sent_at: [Option<Instant>; 3],
     /// 上次同步给 Mac 的 CapsLock 状态；None = 本代连接还没同步过。
     caps_on: Option<bool>,
     /// 上次把性能摘要写进 client.log 的时刻。
@@ -253,13 +249,9 @@ impl SessionView {
             last_image: None,
             modifiers: keys::ModifierTracker::default(),
             sent: SentInputs::default(),
-            last_mouse: None,
-            physical_buttons: [false; 3],
-            blocked_buttons: [false; 3],
+            mouse: mouse::MouseScheduler::default(),
             request_keyframe_at: None,
             use_nearest: false,
-            pending_press: None,
-            press_sent_at: [None; 3],
             caps_on: None,
             last_perf_log: Instant::now(),
             stats: Stats::default(),
@@ -331,6 +323,23 @@ struct NetHandles {
 
 impl NetHandles {
     fn send_input(&self, sent: &mut SentInputs, event: InputEvent) {
+        if std::env::var_os("WMR_DIAG_INPUT").is_some() {
+            use std::sync::OnceLock;
+            static START: OnceLock<Instant> = OnceLock::new();
+            let ms = START.get_or_init(Instant::now).elapsed().as_millis();
+            match event {
+                InputEvent::MouseButton { button, pressed } => {
+                    log_line(&format!(
+                        "[DIAG] +{ms}ms 鼠标 {button:?} {}",
+                        if pressed { "按下" } else { "松开" }
+                    ));
+                }
+                InputEvent::MouseMove { x, y } => {
+                    log_line(&format!("[DIAG] +{ms}ms 移动 {x},{y}"));
+                }
+                _ => {}
+            }
+        }
         if self.state.ready(self.generation)
             && self
                 .input
@@ -1046,7 +1055,7 @@ impl App {
                     net.status = Some(StatusReport::Ok);
                     if let Some(session) = self.session.as_mut() {
                         session.sent = SentInputs::default();
-                        session.last_mouse = None;
+                        session.mouse.clear();
                     }
                 }
                 NetEvent::Status { generation, status } => {
@@ -3064,7 +3073,6 @@ impl App {
         let focused = ctx.input(|i| i.focused);
         if !focused {
             release_all(session, Some(net));
-            session.last_mouse = None;
             return;
         }
         let (modifiers, events) = ctx.input(|i| (i.modifiers, i.events.clone()));
@@ -3142,108 +3150,76 @@ impl App {
             net.send_input(&mut session.sent, InputEvent::CapsLock { on: caps });
         }
 
-        // 鼠标位置：指针在文件面板里时不算——面板盖在画面上，否则滚轮/点击会漏给 Mac。
-        let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|pos| {
-            !self
-                .file_panel_rect
-                .is_some_and(|panel| panel.contains(*pos))
-        });
+        // 鼠标：指针在文件面板里时不算——面板盖在画面上，否则滚轮/点击会漏给 Mac。
+        let in_panel = |pos: egui::Pos2| {
+            self.file_panel_rect
+                .is_some_and(|panel| panel.contains(pos))
+        };
         let (w, h) = session.decode.size();
-        let mapped = hover.and_then(|pos| map_mouse(pos, rect, w, h));
-        let mut moved_now = false;
-        if let Some(mapped) = mapped {
-            if session.last_mouse != Some(mapped) {
-                session.last_mouse = Some(mapped);
-                moved_now = true;
-                net.send_input(
-                    &mut session.sent,
-                    InputEvent::MouseMove {
-                        x: mapped.0,
-                        y: mapped.1,
-                    },
-                );
+        let map = |pos: egui::Pos2| {
+            if in_panel(pos) {
+                None
+            } else {
+                map_mouse(pos, rect, w, h)
             }
-        } else {
-            session.last_mouse = None;
-        }
-
-        // 点击：先确保有一次移动，隔约 30ms 再按下。
-        // Mac 侧“点按墙纸以显示桌面”的点击只在“移动→按下”有间隔时才认（实测 10ms 即可，0ms 不认）。
-        if let Some((at, index)) = session.pending_press {
-            // 到点就按；期间若指针动了（说明是拖窗口/滚动条），立刻按，避免按在错位的位置。
-            if moved_now || Instant::now() >= at {
-                session.pending_press = None;
-                if let Some(button) = net::mouse_button(index) {
-                    net.send_input(
-                        &mut session.sent,
-                        InputEvent::MouseButton {
-                            button,
-                            pressed: true,
-                        },
-                    );
-                    session.press_sent_at[index] = Some(Instant::now());
-                }
+        };
+        let now = Instant::now();
+        // 先按事件顺序处理本帧的按键（每个事件自带发生时的位置），再处理最终位置：
+        // 本帧里“按下 + 松开 + 再移动”这类序列因此不会被压扁或乱序。
+        for event in &events {
+            if let egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } = event
+            {
+                let index = match button {
+                    egui::PointerButton::Primary => 0,
+                    egui::PointerButton::Secondary => 1,
+                    egui::PointerButton::Middle => 2,
+                    _ => continue,
+                };
+                session.mouse.button(now, index, *pressed, map(*pos));
             }
         }
-
-        // 鼠标按键
-        let buttons = ctx.input(|i| {
+        let hover = ctx.input(|i| i.pointer.hover_pos()).and_then(map);
+        session.mouse.moved(now, hover);
+        // 丢了“松开”事件时（失焦、在窗口外松手）按 egui 的按键电平补发松开。
+        let levels = ctx.input(|i| {
             [
                 i.pointer.button_down(egui::PointerButton::Primary),
                 i.pointer.button_down(egui::PointerButton::Secondary),
                 i.pointer.button_down(egui::PointerButton::Middle),
             ]
         });
-        for index in 0..3 {
-            if !buttons[index] {
-                session.blocked_buttons[index] = false;
-            }
-            if buttons[index] && !session.physical_buttons[index] && mapped.is_none() {
-                session.blocked_buttons[index] = true;
-            }
-            let pressed_before = session.sent.holds_button(index);
-            if pressed_before && !buttons[index] {
-                // 按下刚发出去不足 60ms 时先不发松开：延迟按下后用户可能已经松手，
-                // 同一帧里连发按下+松开，Mac 会当成没点。
-                let too_soon = session.press_sent_at[index]
-                    .is_some_and(|at| at.elapsed() < Duration::from_millis(60));
-                if !too_soon {
-                    if let Some(button) = net::mouse_button(index) {
-                        let event = InputEvent::MouseButton {
-                            button,
-                            pressed: false,
-                        };
-                        net.send_input(&mut session.sent, event);
-                    }
-                    session.sent.clear_button(index);
-                    session.press_sent_at[index] = None;
+        session.mouse.sync_levels(now, levels);
+        // 发出所有到点的命令；还有没到点的就安排精确唤醒，不依赖空闲时的低频重绘。
+        for cmd in session.mouse.pop_due(Instant::now()) {
+            match cmd {
+                mouse::MouseCmd::Move(x, y) => {
+                    net.send_input(&mut session.sent, InputEvent::MouseMove { x, y });
                 }
-            } else if !pressed_before
-                && buttons[index]
-                && mapped.is_some()
-                && !session.physical_buttons[index]
-                && !session.blocked_buttons[index]
-                && session.pending_press.is_none()
-            {
-                if let (Some(_button), Some(pos)) = (net::mouse_button(index), mapped) {
-                    // 先确保有一次移动，再隔 30ms 按下：Mac 对“移动和按下同一时刻”的点击不认
-                    // （表现为点桌面藏起窗口后，再点同位置窗口收不回来）。
-                    if !moved_now {
+                mouse::MouseCmd::Button { index, pressed } => {
+                    if let Some(button) = net::mouse_button(index) {
                         net.send_input(
                             &mut session.sent,
-                            InputEvent::MouseMove { x: pos.0, y: pos.1 },
+                            InputEvent::MouseButton { button, pressed },
                         );
+                        if !pressed {
+                            session.sent.clear_button(index);
+                        }
                     }
-                    session.pending_press =
-                        Some((Instant::now() + Duration::from_millis(30), index));
                 }
             }
         }
-        session.physical_buttons = buttons;
+        if let Some(due) = session.mouse.next_due() {
+            ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
+        }
 
         // 滚轮：默认 Mac 风格（与当前一致）；选 Windows 风格时两轴反向。
         let scroll = ctx.input(|i| i.raw_scroll_delta);
-        if mapped.is_some() && (scroll.x.abs() > 0.01 || scroll.y.abs() > 0.01) {
+        if hover.is_some() && (scroll.x.abs() > 0.01 || scroll.y.abs() > 0.01) {
             let (dx, dy) = wheel_delta(scroll, self.wheel_windows);
             net.send_input(&mut session.sent, InputEvent::Wheel { dx, dy });
         }
@@ -3343,7 +3319,8 @@ fn release_all(session: &mut SessionView, net: Option<&NetHandles>) {
             );
         }
     }
-    session.last_mouse = None;
+    // 排队中还没发出的鼠标命令一并丢弃（已发出的按下由上面的 SentInputs 抬起）。
+    session.mouse.clear();
 }
 
 /// 文件列表的一行（iOS 风格）：44pt 行高、左侧图标、右侧大小或箭头、行间细分隔线。
