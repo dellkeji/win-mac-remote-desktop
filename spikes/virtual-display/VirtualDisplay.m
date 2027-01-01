@@ -17,6 +17,7 @@
 
 #include <unistd.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <IOKit/hidsystem/event_status_driver.h>
 #include <IOKit/hidsystem/ev_keymap.h>
 #include <IOKit/hidsystem/IOHIDLib.h>
@@ -161,4 +162,29 @@ bool VDPostCapsLock(void) {
     usleep(30 * 1000);
     IOServiceClose(connect);
     return kr == KERN_SUCCESS && kr2 == KERN_SUCCESS;
+}
+
+
+static IOPMAssertionID gDisplayAssertion = 0;
+
+bool VDDisplayKeepAwake(bool enable) {
+    if (!enable) {
+        if (gDisplayAssertion != 0) {
+            IOPMAssertionRelease(gDisplayAssertion);
+            gDisplayAssertion = 0;
+        }
+        return true;
+    }
+    // 先宣告一次用户活动：等同 caffeinate -u，可把已经休眠的显示器唤醒。
+    IOPMAssertionDeclareUserActivity(CFSTR("WinMacRemote"), kIOPMUserActiveLocal, NULL);
+    if (gDisplayAssertion == 0) {
+        IOReturn result = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
+            CFSTR("WinMacRemote"), &gDisplayAssertion);
+        if (result != kIOReturnSuccess) {
+            gDisplayAssertion = 0;
+            return false;
+        }
+    }
+    return true;
 }

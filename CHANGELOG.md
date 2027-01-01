@@ -2,6 +2,23 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.5] - 2026-12-31
+
+### 修复
+
+- **Mac 显示器休眠导致采集卡在「等待录屏确认」**：171（Intel）的显示器 60 秒后休眠，ScreenCaptureKit 停止出帧，
+  部署后连接会卡在 waitingForScreenApproval，之前只能手动 `caffeinate -u` 唤醒。现在助手在有客户端观看时
+  声明用户活动并持有 `PreventUserIdleDisplaySleep` 断言（`VDDisplayKeepAwake`），休眠的显示器会被立即唤醒并保持常亮；
+  客户端全部断开后释放，恢复系统节能。改分辨率 exec 重建助手前先释放断言，新进程启动时按 `WMR_VIEWERS` 重新申请
+  （否则同 PID 的 exec 会残留多个断言，实测残留 4 个）。
+  - 171 实测：`pmset displaysleepnow` 强制休眠（电源=1）→ 客户端连上后变为 4、状态 `ok`、快照正常、仅 1 个断言；
+    断开后会话超时释放，断言回到 0。
+- **颜色还原补齐验证**：119（M3 Ultra / macOS 26）与 171（Intel / macOS 15）补跑色块测试，白 255 / 黑 0 / 中灰 128 / 原色偏差 ≤1，均正确。
+
+### 说明
+
+- 119、171 之前停在锁屏/显示器休眠，本轮已恢复可测状态；119 锁屏通过客户端键盘注入输入密码解锁（Xcode 未受影响）。
+
 ## [0.4.4] - 2026-12-30
 
 ### 新增
@@ -417,6 +434,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.4.5]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.5
 [0.4.4]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.4
 [0.4.3]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.3
 [0.4.2]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.2

@@ -700,6 +700,9 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
             setArg("--width", "\(width)")
             setArg("--height", "\(height)")
             setArg("--virtual-display", "always")
+            // exec 会保留同一 PID 的电源断言：不先释放就会残留一堆 PreventUserIdleDisplaySleep，
+            // 而且断开后也无法清干净。新进程启动时会按 WMR_VIEWERS 重新申请。
+            _ = VDDisplayKeepAwake(false)
             setenv("WMR_VIEWERS", "\(viewerCount)", 1)
             var cargs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
             cargs.append(nil)
@@ -788,6 +791,10 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
         displayTimer = timer
         timer.resume()
         startCursorPolling()
+        // 改分辨率 exec 重启后观众数还在：立刻恢复“观看期间显示器常亮”。
+        if viewerCount > 0 {
+            _ = VDDisplayKeepAwake(true)
+        }
         // 静止画面无损精修：live 画面停下约 0.6s 后，把最后一帧编码成 PNG 静帧发送。
         // 不用 SCScreenshotManager 重新抓图：抓图会让 SCStream 再吐一帧，导致 0.6s 后又触发。
         let still = DispatchSource.makeTimerSource(queue: .main)
@@ -1380,6 +1387,10 @@ final class App: NSObject, SCStreamOutput, SCStreamDelegate {
                 lastCursorFingerprint = ""
                 stillSent = false
                 lastStillPixels = nil
+                // 观看期间保持显示器常亮；休眠的显示器此时会被唤醒，否则采集会卡在“等待录屏确认”。
+                _ = VDDisplayKeepAwake(true)
+            } else if previous > 0 && viewerCount == 0 {
+                _ = VDDisplayKeepAwake(false)
             }
             log("客户端数：\(previous) → \(viewerCount)")
         case "keyframe":
