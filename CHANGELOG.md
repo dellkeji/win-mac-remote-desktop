@@ -2,6 +2,31 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.4] - 2026-12-30
+
+### 新增
+
+- **服务器指纹变化时可以确认并更新**：此前 Mac 重装/重置配置后证书变了，客户端只会显示「指纹不匹配」并无限重连，
+  用户只能手动编辑地址簿。现在握手失败且地址簿里有已存指纹时，客户端会**只读一次对端指纹**（TOFU 探测，不发送密码）：
+  与期望值不同就发出 `FingerprintChanged`，**网络线程停止重连**，弹出「服务器证书已变化」对话框，
+  分组显示原来记住的指纹与现在出示的指纹，说明可能原因（重装/重置，或被冒充）。
+  点「信任新指纹并重连」才会把新指纹写进地址簿并重新连接；点「取消」什么都不改、不再重连。
+- 网络不通这类普通失败不受影响：探测失败/指纹一致时仍走原来的退避重连。
+
+### 验证
+
+- 真机（116）：备份并删除其 `identity.{cert,key}.der` 让 agent 生成新证书（指纹 `b1e5e5c8…` → `6ba9c7a9…`）。
+  - 点「连接」：弹出对话框，新旧指纹显示正确；等待 17 秒内只发起 **1 次** 连接（没有重连循环）。
+  - 「取消」：弹窗消失，地址簿指纹不变，没有新连接。
+  - 「信任新指纹并重连」：地址簿指纹更新为新值，随后连上并出画面。
+  - 测完已还原 116 的证书（指纹回到 `b1e5e5c8…`）与本机地址簿。
+
+### 调研（未改正式代码）
+
+- **Windows 硬件解码评估**（`docs/plans/2026-12-30-hardware-decode-evaluation.md`）：Media Foundation + DXVA 在 RTX 2060 上
+  每帧 12 ms → 1.0 ms（高运动）/ 4.1 → 0.9 ms（日常文字），CPU 降到 1/112 与 1/18，输出与 OpenH264 逐像素一致（含负向对照）。
+  即使每帧读回 CPU 也只要 2.5 ms。建议分步落地、保留 OpenH264 回退；未在 AMD/Intel 核显上验证。
+
 ## [0.4.3] - 2026-12-29
 
 ### 修复
@@ -392,6 +417,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.4.4]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.4
 [0.4.3]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.3
 [0.4.2]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.2
 [0.4.1]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.1

@@ -133,6 +133,12 @@ pub enum NetEvent {
     Displays(Vec<proto::DisplayInfo>),
     /// Mac 端下发的光标形状。
     Cursor(proto::CursorShape),
+    /// 这台 Mac 现在出示的证书指纹与地址簿里记的不一致（重装 / 换证书 / 可能被冒充）。
+    /// 网络线程在发出它之后停止重连，等用户决定。
+    FingerprintChanged {
+        expected: String,
+        actual: String,
+    },
     /// 首次连接时学到并信任的服务器指纹。
     Fingerprint(String),
     /// 密码错误：不再自动重连，交回界面重新输入。
@@ -281,6 +287,23 @@ fn is_unknown_frame_kind(error: &anyhow::Error) -> bool {
         error.downcast_ref::<proto::DecodeError>(),
         Some(proto::DecodeError::BadEnum("FrameKind", _))
     )
+}
+
+/// 只读对端出示的证书指纹：TOFU 连接，握手完成即关闭，不发任何认证信息。
+/// 超时或失败返回 None（按普通网络错误处理）。
+async fn probe_fingerprint(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+    identity: &Identity,
+) -> Option<Fingerprint> {
+    let probe = transport::connect_tofu(endpoint, addr, identity);
+    match tokio::time::timeout(Duration::from_secs(4), probe).await {
+        Ok(Ok((session, fingerprint))) => {
+            session.close("fingerprint probe");
+            Some(fingerprint)
+        }
+        _ => None,
+    }
 }
 
 pub fn reconnect_backoff(failures: u32) -> Duration {
@@ -466,7 +489,21 @@ async fn run_network(mut spec: ConnectSpec, identity: Identity, mut io: NetworkI
             }
         };
         let failure = match connected {
-            Err(error) => format!("连接失败：{error:#}"),
+            Err(error) => {
+                if let Some(expected) = spec.fingerprint {
+                    // 握手失败可能是网络问题，也可能是证书变了：只读一次对端指纹（不发密码）来区分。
+                    if let Some(actual) = probe_fingerprint(&endpoint, spec.addr, &identity).await {
+                        if actual != expected {
+                            let _ = io.events.send(NetEvent::FingerprintChanged {
+                                expected: expected.to_hex(),
+                                actual: actual.to_hex(),
+                            });
+                            return Ok(());
+                        }
+                    }
+                }
+                format!("连接失败：{error:#}")
+            }
             Ok((session, welcome, learned)) => {
                 if welcome.status == StatusReport::WrongPassword {
                     session.close("wrong password");

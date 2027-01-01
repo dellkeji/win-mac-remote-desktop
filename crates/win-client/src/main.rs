@@ -109,6 +109,13 @@ enum Dialog {
         auto_init: bool,
         error: Option<String>,
     },
+    /// 这台 Mac 出示的证书指纹与地址簿里记的不一致：让用户核对后决定是否信任新指纹。
+    FingerprintChanged {
+        host: usize,
+        addr: String,
+        expected: String,
+        actual: String,
+    },
 }
 
 /// 一次文件传输（上传或下载）的界面状态。
@@ -1039,6 +1046,7 @@ impl App {
             return;
         };
         let mut drop_net = false;
+        let mut fingerprint_changed = false;
         while let Ok(event) = net.events.try_recv() {
             match event {
                 NetEvent::Connecting => net.detail = "正在连接".to_owned(),
@@ -1134,6 +1142,23 @@ impl App {
                 }
                 NetEvent::Displays(list) => {
                     net.displays = list;
+                }
+                NetEvent::FingerprintChanged { expected, actual } => {
+                    let addr = net.host_addr.clone();
+                    let host = self
+                        .book
+                        .hosts
+                        .iter()
+                        .position(|host| host.addr == addr)
+                        .unwrap_or(usize::MAX);
+                    log_line(&format!("服务器指纹已变化：期望 {expected}，实际 {actual}"));
+                    self.dialog = Some(Dialog::FingerprintChanged {
+                        host,
+                        addr,
+                        expected,
+                        actual,
+                    });
+                    fingerprint_changed = true;
                 }
                 NetEvent::Cursor(shape) => match png::decode(&shape.png) {
                     Ok((width, height, rgba)) => {
@@ -1264,6 +1289,11 @@ impl App {
         }
         if drop_net {
             self.teardown("认证失败或协议不兼容");
+            return;
+        }
+        if fingerprint_changed {
+            // 网络线程已经停止重连；这里只需收掉会话，弹窗留给用户决定。
+            self.teardown("服务器指纹变化，等待用户确认");
             return;
         }
         // 视频解码在独立线程完成：这里只取最新图像上传成纹理，并折算每秒统计。
@@ -4104,6 +4134,78 @@ impl App {
                         username,
                         password,
                         remember,
+                    });
+                }
+            }
+            Dialog::FingerprintChanged {
+                host,
+                addr,
+                expected,
+                actual,
+            } => {
+                let mut trust = false;
+                let mut cancel = false;
+                let group = |hex: &str| -> String {
+                    hex.as_bytes()
+                        .chunks(8)
+                        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                if modal(ctx, "服务器证书已变化", 560.0, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} 出示的证书与上次记住的不一致，已停止连接。",
+                            hosts::display_address(&addr)
+                        ))
+                        .color(TEXT_MAIN),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "常见原因：这台 Mac 重装了系统或 Mac 端、重置了配置。\
+                             也可能是有人冒充这台机器——不确定时先取消，向管理员核对下面的新指纹。",
+                        )
+                        .size(12.5)
+                        .color(TEXT_WEAK),
+                    );
+                    ui.add_space(12.0);
+                    field_label(ui, "原来记住的指纹");
+                    ui.monospace(group(&expected));
+                    ui.add_space(8.0);
+                    field_label(ui, "现在出示的指纹");
+                    ui.label(
+                        egui::RichText::new(group(&actual))
+                            .monospace()
+                            .color(egui::Color32::from_rgb(200, 80, 40)),
+                    );
+                    ui.add_space(16.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(primary_button("信任新指纹并重连")).clicked() {
+                            trust = true;
+                        }
+                        if ui.add(ghost_button("取消")).clicked() {
+                            cancel = true;
+                        }
+                    });
+                }) {
+                    cancel = true;
+                }
+                if trust {
+                    if let Some(entry) = self.book.hosts.get_mut(host) {
+                        entry.fingerprint = Some(actual.clone());
+                        let _ = self.book.save();
+                    }
+                    log_line(&format!("用户确认信任新指纹：{actual}"));
+                    if host != usize::MAX {
+                        self.start_host(host);
+                    }
+                } else if !cancel {
+                    self.dialog = Some(Dialog::FingerprintChanged {
+                        host,
+                        addr,
+                        expected,
+                        actual,
                     });
                 }
             }
