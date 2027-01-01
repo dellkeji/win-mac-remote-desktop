@@ -72,7 +72,16 @@ fn run(
     ctx: &egui::Context,
 ) {
     let mut decoder = match VideoDecoder::new() {
-        Ok(decoder) => decoder,
+        Ok(decoder) => {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            let kind = if decoder.is_hardware() {
+                "Media Foundation 硬解"
+            } else {
+                "OpenH264 软解"
+            };
+            LOGGED.call_once(|| crate::log_line(&format!("视频解码：{kind}")));
+            decoder
+        }
         Err(error) => {
             crate::log_line(&format!("创建解码器失败：{error:#}"));
             return;
@@ -138,7 +147,7 @@ fn run(
                 .bytes
                 .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
             let start = Instant::now();
-            match decoder.decode(&frame.payload, frame.header.keyframe) {
+            match decoder.decode(size.0, size.1, &frame.payload, frame.header.keyframe) {
                 Ok(true) => {
                     shared
                         .decode_us

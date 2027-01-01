@@ -1,7 +1,8 @@
 //! H.264 解码与 RGBA 转换。UI 只负责把转换好的图像上传成纹理。
 //!
-//! 流程：openH264 解出 YUV420 → 拷出三个平面 → [`VideoDecoder::take_image`] 按 BT.709 限幅
-//! 一遍转成 `Color32`（x86_64 用 SSE2，一次处理 8 个像素；其他平台走标量参考实现）。
+//! 流程：解码器（Windows 优先 Media Foundation/DXVA 硬解，失败回退 openH264）解出 YUV420 →
+//! 拷出三个平面 → [`VideoDecoder::take_image`] 按 BT.709 限幅一遍转成 `Color32`
+//! （x86_64 用 SSE2，一次处理 8 个像素；其他平台走标量参考实现）。
 //! 这样省掉原先 RGB → RGBA → `Color32` 的两次整屏拷贝，并且修正了此前把限幅 YUV 当全范围
 //! 解释造成的对比度压缩（白色只有 235）。
 
@@ -195,8 +196,18 @@ fn yuv420_to_rgba(planes: &Planes, width: usize, height: usize, out: &mut [u8]) 
     }
 }
 
+enum Backend {
+    Soft {
+        decoder: Decoder,
+    },
+    #[cfg(windows)]
+    Hard(crate::mfdec::MfDecoder),
+}
+
 pub struct VideoDecoder {
-    decoder: Decoder,
+    backend: Backend,
+    /// 当前是否在用硬件解码（写进日志/统计，便于现场排查）。
+    hardware: bool,
     size: (usize, usize),
     waiting_keyframe: bool,
     planes: Planes,
@@ -205,19 +216,63 @@ pub struct VideoDecoder {
 }
 
 impl VideoDecoder {
+    /// 优先尝试 Windows 硬件解码（Media Foundation/DXVA），失败时由 `decode` 自动回退 OpenH264。
+    /// 设置环境变量 `WMR_HW_DECODE=0` 可强制使用软解。
     pub fn new() -> Result<Self> {
-        Ok(Self {
-            decoder: Decoder::new().context("创建 H.264 解码器失败")?,
+        #[cfg(windows)]
+        {
+            let disabled = std::env::var("WMR_HW_DECODE").is_ok_and(|value| value == "0");
+            if !disabled {
+                return Ok(Self::with_backend(
+                    Backend::Hard(crate::mfdec::MfDecoder::new()),
+                    true,
+                ));
+            }
+        }
+        Ok(Self::with_backend(
+            Backend::Soft {
+                decoder: Decoder::new().context("创建 H.264 解码器失败")?,
+            },
+            false,
+        ))
+    }
+
+    fn with_backend(backend: Backend, hardware: bool) -> Self {
+        Self {
+            backend,
+            hardware,
             size: (0, 0),
             waiting_keyframe: true,
             planes: Planes::default(),
             pending: false,
-        })
+        }
+    }
+
+    /// 当前是否使用硬件解码。
+    pub fn is_hardware(&self) -> bool {
+        self.hardware
     }
 
     /// 参考链断开后重建解码器。
     pub fn reset(&mut self) -> Result<()> {
-        self.decoder = Decoder::new().context("重建 H.264 解码器失败")?;
+        match &mut self.backend {
+            Backend::Soft { decoder } => {
+                *decoder = Decoder::new().context("重建 H.264 解码器失败")?;
+            }
+            #[cfg(windows)]
+            Backend::Hard(decoder) => decoder.reset(),
+        }
+        self.size = (0, 0);
+        self.waiting_keyframe = true;
+        self.pending = false;
+        Ok(())
+    }
+
+    fn fallback_to_soft(&mut self) -> Result<()> {
+        self.backend = Backend::Soft {
+            decoder: Decoder::new().context("创建回退 H.264 解码器失败")?,
+        };
+        self.hardware = false;
         self.size = (0, 0);
         self.waiting_keyframe = true;
         self.pending = false;
@@ -230,42 +285,79 @@ impl VideoDecoder {
 
     /// 解码一帧；返回 true 表示有新画面可以 [`take_image`](Self::take_image)。
     /// 只做 H.264 解码并把 YUV 平面拷出来（约 1.4 MB），颜色转换推迟到真正需要显示时再做。
-    pub fn decode(&mut self, payload: &[u8], keyframe: bool) -> Result<bool> {
+    pub fn decode(
+        &mut self,
+        width: usize,
+        height: usize,
+        payload: &[u8],
+        keyframe: bool,
+    ) -> Result<bool> {
         if self.waiting_keyframe && !keyframe {
             return Ok(false);
         }
         let annexb = avcc_to_annexb(payload);
-        match self.decoder.decode(&annexb) {
-            Ok(Some(yuv)) => {
-                self.waiting_keyframe = false;
-                let (width, height) = yuv.dimensions();
-                self.size = (width, height);
-                let chroma_width = width.div_ceil(2);
-                let chroma_height = height.div_ceil(2);
-                let (y_stride, u_stride, v_stride) = yuv.strides();
-                copy_plane(&mut self.planes.y, yuv.y(), y_stride, width, height);
-                copy_plane(
-                    &mut self.planes.u,
-                    yuv.u(),
-                    u_stride,
-                    chroma_width,
-                    chroma_height,
-                );
-                copy_plane(
-                    &mut self.planes.v,
-                    yuv.v(),
-                    v_stride,
-                    chroma_width,
-                    chroma_height,
-                );
-                self.pending = true;
-                Ok(true)
-            }
-            Ok(None) => Ok(false),
-            Err(error) => {
-                // 丢帧后参考链断了，等下一个关键帧再恢复。
-                self.waiting_keyframe = true;
-                Err(anyhow::anyhow!("{error}"))
+        match &mut self.backend {
+            Backend::Soft { decoder } => match decoder.decode(&annexb) {
+                Ok(Some(yuv)) => {
+                    self.waiting_keyframe = false;
+                    let (width, height) = yuv.dimensions();
+                    self.size = (width, height);
+                    let chroma_width = width.div_ceil(2);
+                    let chroma_height = height.div_ceil(2);
+                    let (y_stride, u_stride, v_stride) = yuv.strides();
+                    copy_plane(&mut self.planes.y, yuv.y(), y_stride, width, height);
+                    copy_plane(
+                        &mut self.planes.u,
+                        yuv.u(),
+                        u_stride,
+                        chroma_width,
+                        chroma_height,
+                    );
+                    copy_plane(
+                        &mut self.planes.v,
+                        yuv.v(),
+                        v_stride,
+                        chroma_width,
+                        chroma_height,
+                    );
+                    self.pending = true;
+                    Ok(true)
+                }
+                Ok(None) => Ok(false),
+                Err(error) => {
+                    // 丢帧后参考链断了，等下一个关键帧再恢复。
+                    self.waiting_keyframe = true;
+                    Err(anyhow::anyhow!("{error}"))
+                }
+            },
+            #[cfg(windows)]
+            Backend::Hard(decoder) => {
+                if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+                    // 硬解要求偶数且非零尺寸；不满足直接回退软解。
+                    crate::log_line(&format!("硬解不支持 {width}x{height}，回退 OpenH264"));
+                    self.fallback_to_soft()?;
+                    self.waiting_keyframe = true;
+                    return Err(anyhow::anyhow!("尺寸不适合硬件解码"));
+                }
+                match decoder.decode(width, height, &annexb) {
+                    Ok(Some(frame)) => {
+                        let (y, u, v, w, h) = crate::mfdec::nv12_to_planes(&frame);
+                        self.planes.y = y;
+                        self.planes.u = u;
+                        self.planes.v = v;
+                        self.size = (w, h);
+                        self.pending = true;
+                        self.waiting_keyframe = false;
+                        Ok(true)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(error) => {
+                        // 初始化失败或解码中出错（如设备丢失）：永久回退软解，本次请求关键帧由上层处理。
+                        crate::log_line(&format!("硬件解码失败，回退 OpenH264：{error:#}"));
+                        self.fallback_to_soft()?;
+                        Err(error)
+                    }
+                }
             }
         }
     }

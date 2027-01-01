@@ -14,6 +14,8 @@ mod decode;
 mod files;
 mod hosts;
 mod keys;
+#[cfg(windows)]
+mod mfdec;
 mod mouse;
 mod net;
 mod png;

@@ -2,6 +2,21 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.6] - 2026-12-31
+
+### 优化
+
+- **Windows 硬件解码（Media Foundation + DXVA，第一步）**：按评估文档实现「硬解 + 读回 CPU」，渲染路径不变。
+  - 新增 `mfdec.rs`（仅 Windows）：创建微软 H.264 解码 MFT，绑定 D3D11 设备管理器（`MF_SA_D3D11_AWARE`）走 DXVA，
+    `MF_LOW_LATENCY=1`，输出 GPU 纹理里的 NV12；按纹理描述缓存 staging 纹理读回 CPU，再转成现有 I420 平面交给 SSE2 颜色转换。
+  - **自动回退**：`MfDecoder` 初始化失败（无 D3D11/不支持、协商失败）、尺寸异常、或解码中出错（设备丢失等）都会
+    记录日志并永久回退 OpenH264，随后由上层请求关键帧恢复。环境变量 `WMR_HW_DECODE=0` 可强制软解。
+  - 客户端启动/首次连接在 `client.log` 记一行「视频解码：Media Foundation 硬解 / OpenH264 软解」。
+  - 实测（116，Safari 动画约 12 Mbps，1280×768）：解码线程 CPU 从 ~29% 降到 ~12%，每帧「解码」从 7.7–9.5 ms 降到 ~4.2 ms
+    （含读回与 NV12 拆分；其中纯硬解 ~1 ms、读回 ~1.5 ms），无解码失败；1920×1080 硬解读回尺寸与画面正常；
+    色块颜色与软解一致；`WMR_HW_DECODE=0` 回退正常。
+  - **未验证**：只在 NVIDIA RTX 2060 上测过；AMD/Intel 核显、设备丢失恢复路径、Windows N 版（无 MF）的真实回退未测。
+
 ## [0.4.5] - 2026-12-31
 
 ### 修复
@@ -434,6 +449,7 @@
 - 音频仅验证到数据侧，未确认扬声器实际出声。
 - 登录后自启、双屏并存切换尚未实测。
 
+[0.4.6]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.6
 [0.4.5]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.5
 [0.4.4]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.4
 [0.4.3]: https://github.com/dellkeji/win-mac-remote-desktop/releases/tag/v0.4.3
